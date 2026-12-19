@@ -6,6 +6,122 @@
 
 工具包含两层：`scan` 做静态分析；`mutate` / `verify` 生成有限数量的变异并执行项目测试。Python 使用标准库 AST；TS/JS 使用正则与结构化扫描，不是完整编译器或类型检查器。它只能检查已识别的写法，零发现不代表所有测试都可靠。
 
+## 项目架构
+
+### 接入与分析架构
+
+Skill 负责指导 Agent 选择检查范围、运行工具并复核结果；Python 引擎负责静态提取、规则检查、变异执行和报告生成。DSH 适配器只注册随包提供的 Skill，安装插件时不会自动运行项目测试。
+
+```mermaid
+flowchart TB
+    subgraph Access["接入层"]
+        Host["DSH / 其他 Agent 宿主"]
+        Adapter["DSH 适配器<br/>dsh/index.js"]
+        Skill["SKILL.md<br/>审查工作流与结果解读"]
+        Direct["开发者 / CI<br/>独立 Python CLI"]
+        Adapter -->|"注册技能与资源路径"| Host
+        Host -->|"读取技能说明"| Skill
+    end
+
+    subgraph Engine["Python 分析引擎"]
+        CLI["cli.py<br/>scan / mutate / verify / explain"]
+        Discover["discover.py<br/>源码、测试与 Git 改动范围"]
+        PY["py_indexer.py + py_auditor.py<br/>Python AST 索引与测试审计"]
+        TS["ts_indexer.py + ts_auditor.py<br/>TS / JS 有限结构化扫描"]
+        Contract["contract.py + models.py<br/>契约模型与载荷、签名核对"]
+        Mutator["mutator.py<br/>生成候选、创建工作副本、执行变异"]
+        Summary["AuditSummary<br/>发现、指标、变异结果与盲区"]
+        Report["report.py<br/>报告序列化与规则说明"]
+
+        CLI --> Discover
+        Discover -->|"scan / verify"| PY
+        Discover -->|"scan / verify"| TS
+        PY --> Contract
+        TS --> Contract
+        PY -->|"目标与断言检查"| Summary
+        TS -->|"目标与断言检查"| Summary
+        Contract -->|"契约冲突证据"| Summary
+        Discover -->|"mutate / verify"| Mutator
+        Mutator --> Summary
+        Summary --> Report
+        CLI -->|"explain：规则或已有发现"| Report
+    end
+
+    Tests["目标项目的测试进程<br/>需要项目测试工具与依赖"]
+    Output["Markdown / JSON 报告<br/>终端说明与退出码"]
+
+    Skill -.->|"Agent 按授权运行"| CLI
+    Direct --> CLI
+    Mutator -->|"运行基线及变异后的测试"| Tests
+    Tests -->|"退出状态与耗时"| Mutator
+    Report --> Output
+
+    classDef entry fill:#eff6ff,stroke:#2563eb,color:#172554
+    classDef analysis fill:#ecfdf5,stroke:#059669,color:#064e3b
+    classDef execution fill:#fff7ed,stroke:#ea580c,color:#7c2d12
+    classDef result fill:#f5f3ff,stroke:#7c3aed,color:#2e1065
+    class Host,Adapter,Skill,Direct,CLI entry
+    class Discover,PY,TS,Contract analysis
+    class Mutator,Tests execution
+    class Summary,Report,Output result
+```
+
+图中实线表示调用或数据流，虚线表示 Agent 根据 Skill 执行操作。静态层只分析能识别的源码与测试写法；变异层会实际执行测试。工作副本可能通过硬链接或目录链接共享资源，不提供安全隔离。
+
+### 一次审查的执行流程
+
+`verify` 按顺序运行静态检查和变异验证；`scan` 只运行静态检查，`mutate` 直接进入变异阶段。`explain` 单独读取规则说明或已有报告，不启动测试。
+
+```mermaid
+flowchart TD
+    Start["选择命令与审查范围"] --> Command{"命令"}
+    Command -->|"explain"| Explain["读取规则说明或已有发现"]
+    Explain --> Text["输出解释"]
+
+    Command -->|"scan / verify"| Static["发现文件、建立索引<br/>检查 Mock 契约与断言"]
+    Static --> NeedMutation{"当前是 verify？"}
+    NeedMutation -->|"否：scan"| Merge["汇总当前发现与指标"]
+    NeedMutation -->|"是"| Candidates["按目标文件和改动行生成候选"]
+    Command -->|"mutate"| Candidates
+
+    Candidates --> HasCandidates{"存在候选？"}
+    HasCandidates -->|"否"| Merge
+    HasCandidates -->|"是"| Copy["创建工作副本"]
+    Copy --> Baseline["运行未变异基线测试"]
+    Baseline --> Pass{"基线通过？"}
+    Pass -->|"否或执行出错"| Error["清理工作副本<br/>返回执行错误，退出码 3"]
+    Pass -->|"是"| Inject["改写一个候选位置"]
+    Inject --> Run["运行所选测试"]
+    Run --> Status{"测试结果"}
+    Status -->|"退出码 0"| Survived["SURVIVED<br/>记录 MRC007，需复核变异语义"]
+    Status -->|"非零退出码"| Killed["KILLED<br/>也可能来自编译或依赖错误"]
+    Status -->|"超时"| Timeout["TIMEOUT<br/>单独记录"]
+    Survived --> Restore["恢复该文件并清理字节码"]
+    Killed --> Restore
+    Timeout --> Restore
+    Restore --> More{"还有候选？"}
+    More -->|"是"| Inject
+    More -->|"否"| Cleanup["清理工作副本"]
+    Cleanup --> Merge
+    Merge --> Output["写出 report.md / report.json<br/>按发现及阈值返回退出码"]
+```
+
+没有候选时会跳过测试执行，因此零变异不能当成有效覆盖证明。基线失败时停止变异并返回执行错误；`SURVIVED` 需要排查覆盖缺口、等价变异与不可达路径，`KILLED` 也需要确认失败原因。
+
+### 核心代码导航
+
+| 模块 | 职责 |
+| --- | --- |
+| [SKILL.md](skills/mock-reality-check/SKILL.md) | Agent 审查步骤、执行边界与结果复核 |
+| [dsh/index.js](dsh/index.js) | 注册技能、提供安装路径与资源目录、处理卸载重载 |
+| [cli.py](skills/mock-reality-check/scripts/mrc/cli.py) | 命令编排、结果汇总与退出码 |
+| [discover.py](skills/mock-reality-check/scripts/mrc/discover.py) | 发现源码和测试文件、读取 Git 改动行 |
+| [py_indexer.py](skills/mock-reality-check/scripts/mrc/py_indexer.py) / [py_auditor.py](skills/mock-reality-check/scripts/mrc/py_auditor.py) | Python 契约提取、Mock 绑定及断言审计 |
+| [ts_indexer.py](skills/mock-reality-check/scripts/mrc/ts_indexer.py) / [ts_auditor.py](skills/mock-reality-check/scripts/mrc/ts_auditor.py) | TS / JS 可识别写法的索引与检查 |
+| [models.py](skills/mock-reality-check/scripts/mrc/models.py) / [contract.py](skills/mock-reality-check/scripts/mrc/contract.py) | 共享数据结构、返回载荷与调用签名核对 |
+| [mutator.py](skills/mock-reality-check/scripts/mrc/mutator.py) | 变异候选、工作副本、测试执行和清理 |
+| [report.py](skills/mock-reality-check/scripts/mrc/report.py) | Markdown / JSON 输出与规则说明 |
+
 ## 看一个具体问题
 
 ```python
