@@ -1,0 +1,60 @@
+{
+  "name": "mock-reality-check",
+  "version": "0.1.0",
+  "description": "Cross-client Agent Skill + DSH plugin: deterministically audit Python and TypeScript unit tests for hallucinated mock targets, return-schema drift, call-signature mismatches, hollow assertions, and surviving sandbox micro-mutants.",
+  "type": "module",
+  "main": "dsh/index.js",
+  "exports": {
+    ".": "./dsh/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dsh",
+    "skills",
+    "!**/__pycache__",
+    "!**/*.pyc",
+    "!**/*.egg-info",
+    "!**/*.egg-info/**",
+    "cordis.patch.yml",
+    "plugin.json",
+    ".claude-plugin",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "deepseek",
+    "harness",
+    "dsh",
+    "dsh-plugin",
+    "skill",
+    "skills",
+    "agent-skills",
+    "agent-skill",
+    "claude-code",
+    "codex",
+    "workbuddy",
+    "antigravity",
+    "testing",
+    "mock-drift",
+    "mutation-testing",
+    "software-engineering"
+  ],
+  "author": "Iwen-source",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Iwen-source/mock-reality-check.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Iwen-source/mock-reality-check/issues"
+  },
+  "homepage": "https://github.com/Iwen-source/mock-reality-check#readme",
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mock-reality-check"
+version = "0.1.0"
+description = "Deterministic Mock-Contract Drift & Isolated Sandbox Micro-Mutation Test Auditor for Python and TypeScript"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [{ name = "Iwen-source" }]
+keywords = ["testing", "mock", "mutation-testing", "ast", "agent-skill", "dsh-plugin"]
+
+[project.urls]
+Homepage = "https://github.com/Iwen-source/mock-reality-check"
+Repository = "https://github.com/Iwen-source/mock-reality-check"
+Issues = "https://github.com/Iwen-source/mock-reality-check/issues"
+
+[project.scripts]
+mrc = "mrc.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "skills/mock-reality-check/scripts"}
+
+[tool.setuptools.packages.find]
+where = ["skills/mock-reality-check/scripts"]
+include = ["mrc*"]

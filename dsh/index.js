@@ -1,0 +1,110 @@
+// DeepSeek Harness (dsh) plugin adapter for the mock-reality-check skill.
+//
+// Mounted through the package.json `dsh.bundle` manifest (cordis.patch.yml).
+// Registers skills/mock-reality-check/SKILL.md as a DSH skill so the package
+// installs cleanly through `dsh plugin add`, the desktop plugin installer,
+// and dsh-market. Read-only by design: reads only the bundled SKILL.md.
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
+const SKILL_DIR = join(PLUGIN_DIR, 'skills', 'mock-reality-check')
+const SKILL_DIR_TOKEN = "'${CLAUDE_SKILL_DIR}'"
+const FRONTMATTER = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?/u
+
+function parseFrontmatter(block) {
+  const meta = {}
+  for (const line of block.split(/\r?\n/u)) {
+    const match = /^([A-Za-z][\w-]*):\s*(.*)$/u.exec(line)
+    if (!match) continue
+    const raw = match[2].trim()
+    if (raw.startsWith('"')) {
+      try {
+        meta[match[1]] = JSON.parse(raw)
+        continue
+      } catch {
+        // fall through to plain value
+      }
+    }
+    meta[match[1]] = raw
+  }
+  return meta
+}
+
+export function loadSkill(skillDir = SKILL_DIR) {
+  const text = readFileSync(join(skillDir, 'SKILL.md'), 'utf8')
+  const match = FRONTMATTER.exec(text)
+  const meta = match ? parseFrontmatter(match[1]) : {}
+  let content = match ? text.slice(match[0].length) : text
+  const portable = skillDir.replaceAll('\\', '/')
+  if (!/['$`"]/u.test(portable)) {
+    content = content.replaceAll(SKILL_DIR_TOKEN, `'${portable}'`)
+  }
+  return {
+    name: meta.name || 'mock-reality-check',
+    description:
+      meta.description ||
+      'Deterministically audit unit tests for hallucinated mocks, schema drift, hollow assertions, and surviving micro-mutants.',
+    whenToUse: meta.description || undefined,
+    source: 'custom',
+    invocation: { modelInvocable: true, userInvocable: true },
+    content,
+  }
+}
+
+export const name = 'mock-reality-check'
+export const inject = ['skills']
+
+const registeredByName = new WeakMap()
+
+function logError(ctx, message) {
+  if (typeof ctx?.logger?.error === 'function') {
+    ctx.logger.error(message)
+  } else {
+    ctx?.logger?.warn?.(message)
+  }
+}
+
+function alreadyRegistered(registry, skillName) {
+  const owned = registeredByName.get(registry)
+  return owned !== undefined && owned.has(skillName)
+}
+
+function remember(registry, skillName) {
+  const owned = registeredByName.get(registry)
+  if (owned !== undefined) {
+    owned.add(skillName)
+    return
+  }
+  registeredByName.set(registry, new Set([skillName]))
+}
+
+export function apply(ctx) {
+  if (!ctx?.skills || typeof ctx.skills.register !== 'function') {
+    logError(ctx, '[mock-reality-check] 宿主无 skills 注册表：技能未注册，请检查 DSH 版本')
+    return
+  }
+  let skill
+  try {
+    skill = loadSkill()
+  } catch (error) {
+    logError(ctx, `[mock-reality-check] 无法读取 SKILL.md（${error.message}）：技能未注册`)
+    return
+  }
+  if (alreadyRegistered(ctx.skills, name) || alreadyRegistered(ctx.skills, skill.name)) {
+    ctx.logger?.warn?.('[mock-reality-check] 本次加载已注册过该技能，跳过重复注册')
+    return
+  }
+  try {
+    ctx.skills.register(skill)
+  } catch (error) {
+    logError(
+      ctx,
+      `[mock-reality-check] 技能注册失败（${error.message}）：请检查 DSH 版本，或移走手工安装的同名目录`
+    )
+    return
+  }
+  remember(ctx.skills, name)
+  remember(ctx.skills, skill.name)
+}

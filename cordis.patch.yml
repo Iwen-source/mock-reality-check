@@ -1,0 +1,7 @@
+# mock-reality-check bundle patch.
+#
+# Applied automatically by `dsh plugin add` (and by DSH's plugin installer).
+# It mounts dsh/index.js, which registers the bundled SKILL.md as a DSH skill.
+- insert:
+    - id: mock-reality-check
+      name: 'mock-reality-check'

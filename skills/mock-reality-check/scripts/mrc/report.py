@@ -1,0 +1,134 @@
+"""Report serialization (Markdown + JSON) and rule dictionary for explain command."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from .models import AuditSummary
+
+RULE_CATALOG: dict[str, dict[str, str]] = {
+    "MRC001": {
+        "name": "GHOST_PATCH_TARGET（幽灵 Patch / Spy 目标）",
+        "severity": "HIGH",
+        "summary": "测试 Patch / Spy / vi.mock 指向了目标模块中不存在的幻觉符号、未导入符号或已删除路径。",
+        "remediation": "核查被测模块实际导入的符号命名（遵循 Patch where it is used 原则），并在 Python 中添加 `autospec=True`。",
+    },
+    "MRC002": {
+        "name": "MOCK_RETURN_SHAPE_DRIFT（Mock 返回契约漂移）",
+        "severity": "HIGH",
+        "summary": "Mock 伪造的返回值与真实函数的返回类型契约（dataclass / Pydantic / TypedDict / TS interface / 真实 return 字典）不一致，包括幻觉字段、缺失必填字段、字段类型冲突或裸 dict 冒充属性模型。",
+        "remediation": "直接使用真实模型构造函数或共享测试工厂构造返回值，禁止手写残缺/过期的裸字典。",
+    },
+    "MRC003": {
+        "name": "CALL_SIGNATURE_DRIFT（Mock 调用参数签名冲突）",
+        "severity": "HIGH",
+        "summary": "`assert_called_with` / `toHaveBeenCalledWith` 或对 Mock 的调用传入了超过真实签名上限的位置参数、未知关键字参数或漏传必填参数。",
+        "remediation": "对照真实函数定义更新调用参数断言，并开启 `autospec=True` 让运行时自动拦截签名不匹配。",
+    },
+    "MRC004": {
+        "name": "UNCONSTRAINED_INTERNAL_MOCK（内部符号未开启规格约束）",
+        "severity": "MED",
+        "summary": "对仓库内部模块使用 `patch(...)` 时未开启 `autospec=True` / `spec_set`，后续接口变更时 MagicMock 会静默吞掉参数错误与属性拼写错误。",
+        "remediation": "在所有针对内部模块/类的 `patch(...)` 调用中显式加上 `autospec=True`。",
+    },
+    "MRC005": {
+        "name": "TAUTOLOGICAL_SUT_MOCK（被测对象自 Mock）",
+        "severity": "HIGH",
+        "summary": "测试把被测函数（SUT）自身 Mock 掉并直接调用 Mock 对象断言返回值，业务代码 0 行被真实执行。",
+        "remediation": "删除对被测函数自身的 Patch，调用真实被测函数，仅隔离其外部 I/O 或下游边界依赖。",
+    },
+    "MRC006": {
+        "name": "HOLLOW_ASSERTION（空壳/恒真/弱存在性断言）",
+        "severity": "HIGH / MED",
+        "summary": "测试无任何断言、仅含恒真断言（`assert True`）、或在配置了 Mock 后仅断言 `is not None` / `assert_called()` 而未核验任何业务输出。",
+        "remediation": "对业务返回值的核心字段、状态变更或抛出异常类型与消息添加精确断言。",
+    },
+    "MRC007": {
+        "name": "SURVIVING_MUTANT（存活变异体 / 假绿灯测试）",
+        "severity": "HIGH",
+        "summary": "在隔离沙盒中故意篡改业务代码的条件分支、算术运算符或返回值后，测试套件依然 100% 通过，证明测试未能覆盖或有效校验该逻辑。",
+        "remediation": "针对存活变异体所在的分支与返回值补充反向用例和精确值断言，复跑 `mutate` 直至该变异体被 KILLED。",
+    },
+}
+
+
+def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path = out_dir / "report.json"
+    md_path = out_dir / "report.md"
+
+    payload = {
+        "repo": summary.repo,
+        "metrics": {
+            "scanned_source_files": summary.scanned_source_files,
+            "scanned_test_files": summary.scanned_test_files,
+            "indexed_functions": summary.indexed_functions,
+            "indexed_schemas": summary.indexed_schemas,
+            "checked_mocks": summary.checked_mocks,
+            "checked_tests": summary.checked_tests,
+            "total_findings": len(summary.findings),
+            "high_findings": sum(1 for f in summary.findings if f.severity == "HIGH"),
+            "med_findings": sum(1 for f in summary.findings if f.severity == "MED"),
+            "total_mutants": len(summary.mutants),
+            "killed_mutants": sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT")),
+            "survived_mutants": sum(1 for m in summary.mutants if m.status == "SURVIVED"),
+            "mutation_score": summary.mutation_score,
+        },
+        "findings": [f.to_dict() for f in summary.findings],
+        "mutants": [m.to_dict() for m in summary.mutants],
+        "blindspots": summary.blindspots,
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    md_path.write_text(render_markdown(summary), encoding="utf-8")
+    return md_path, json_path
+
+
+def render_markdown(summary: AuditSummary) -> str:
+    high_cnt = sum(1 for f in summary.findings if f.severity == "HIGH")
+    med_cnt = sum(1 for f in summary.findings if f.severity == "MED")
+    lines: list[str] = [
+        "# Mock 契约漂移与测试真伪审计报告",
+        "",
+        "## 1. 扫描概览",
+        "",
+        f"- 仓库路径：`{summary.repo}`",
+        f"- 索引业务源文件：`{summary.scanned_source_files}`（提取函数/方法 `{summary.indexed_functions}` 个，结构化契约 `{summary.indexed_schemas}` 个）",
+        f"- 审计测试文件：`{summary.scanned_test_files}`（检查测试用例 `{summary.checked_tests}` 个，Mock 站点 `{summary.checked_mocks}` 处）",
+        f"- 检出问题总数：`{len(summary.findings)}`（HIGH: `{high_cnt}`，MED: `{med_cnt}`）",
+    ]
+    if summary.mutants:
+        killed = sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT"))
+        survived = sum(1 for m in summary.mutants if m.status == "SURVIVED")
+        score_pct = f"{(summary.mutation_score or 0.0) * 100:.1f}%"
+        lines.append(f"- 沙盒微变异击杀率：`{score_pct}`（击杀 `{killed}` / 存活 `{survived}` / 总计 `{len(summary.mutants)}`）")
+
+    lines.extend(["", "## 2. 问题清单", ""])
+    if not summary.findings:
+        lines.append("未检出幻觉 Mock、契约漂移或假测试问题。")
+    else:
+        for f in summary.findings:
+            cert_tag = "" if f.certainty == "DEFINITE" else " `[可能]`"
+            ref_part = f"（真实契约：`{f.target_ref}`）" if f.target_ref else ""
+            lines.append(f"### [{f.finding_id}] [{f.severity}] `{f.rule_id}` {f.title}{cert_tag}")
+            lines.append(f"- 位置：`{f.file}:{f.line}`（测试：`{f.test_name}`）{ref_part}")
+            lines.append(f"- 证据：{f.detail}")
+            if f.fix_hint:
+                lines.append(f"- 修复建议：{f.fix_hint}")
+            lines.append("")
+
+    if summary.mutants:
+        lines.extend(["## 3. 微变异执行明细", "", "| ID | 算子 | 位置 | 状态 | 原始代码 | 变异后代码 | 耗时 |", "|---|---|---|---|---|---|---|"])
+        for m in summary.mutants:
+            orig_c = m.original_line.replace("|", "\\|")
+            mut_c = m.mutated_line.replace("|", "\\|")
+            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{orig_c}` | `{mut_c}` | {m.duration_ms}ms |")
+        lines.append("")
+
+    if summary.blindspots:
+        lines.extend(["## 4. 静态盲区声明", ""])
+        for b in summary.blindspots:
+            lines.append(f"- {b}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"

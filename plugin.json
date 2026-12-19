@@ -1,0 +1,20 @@
+{
+  "name": "mock-reality-check",
+  "displayName": "Mock Reality Check",
+  "description": "Audit Python and TypeScript unit tests for hallucinated mock targets, return-schema drift, call-signature mismatches, hollow assertions, and surviving sandbox micro-mutants.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Iwen-source",
+    "url": "https://github.com/Iwen-source"
+  },
+  "homepage": "https://github.com/Iwen-source/mock-reality-check",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Iwen-source/mock-reality-check"
+  },
+  "suggestedPrompts": [
+    "审计当前仓库的单测是否存在幻觉 Mock、返回契约漂移或空壳断言",
+    "对本次改动的业务文件和对应单测运行隔离沙盒微变异，验证是不是假绿灯测试",
+    "检查为什么这个项目的单测全绿但线上报 AttributeError / TypeError"
+  ]
+}

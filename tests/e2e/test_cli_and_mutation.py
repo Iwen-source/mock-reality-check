@@ -1,0 +1,91 @@
+"""End-to-end tests covering Python & TypeScript static scan, git --diff mode, explain, and sandbox micro-mutation."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from mrc.cli import main
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+def test_py_bad_repo_passes_pytest_yet_mrc_catches_all_seven_rules(tmp_path: Path):
+    bad_repo = FIXTURES / "py_bad_repo"
+
+    # 1. Confirm normal `pytest` is 100% tricked (all green!)
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-o", f"cache_dir={tmp_path / 'pcache'}"],
+        cwd=str(bad_repo),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Expected bad_repo tests to pass pytest green, got:\n{proc.stdout}\n{proc.stderr}"
+
+    # 2. Run full `mrc verify` (static AST + isolated sandbox micro-mutation)
+    out_dir = tmp_path / "bad_report"
+    rc = main(["verify", str(bad_repo), "--out", str(out_dir)])
+    assert rc == 2  # Blocked on HIGH findings
+
+    report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    found_rules = {f["rule_id"] for f in report_data["findings"]}
+    assert {"MRC001", "MRC002", "MRC003", "MRC004", "MRC005", "MRC006", "MRC007"}.issubset(found_rules)
+    assert report_data["metrics"]["survived_mutants"] >= 1
+    # Sandbox directory must be cleaned up automatically
+    assert not (out_dir.parent / ".sandbox").exists()
+
+    # 3. Verify `explain` works for both rule and finding ID
+    assert main(["explain", str(bad_repo), "--out", str(out_dir), "--finding", "F-001"]) == 0
+    assert main(["explain", "--rule", "MRC007"]) == 0
+
+
+def test_py_clean_repo_passes_verify_with_zero_findings_and_100_percent_kill(tmp_path: Path):
+    clean_repo = FIXTURES / "py_clean_repo"
+    out_dir = tmp_path / "clean_report"
+    rc = main(["verify", str(clean_repo), "--out", str(out_dir)])
+    assert rc == 0
+
+    report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report_data["metrics"]["total_findings"] == 0
+    assert report_data["metrics"]["total_mutants"] >= 3
+    assert report_data["metrics"]["survived_mutants"] == 0
+    assert report_data["metrics"]["mutation_score"] == 1.0
+
+
+def test_ts_bad_repo_static_scan_catches_vitest_mock_drift(tmp_path: Path):
+    ts_repo = FIXTURES / "ts_bad_repo"
+    out_dir = tmp_path / "ts_report"
+    rc = main(["scan", str(ts_repo), "--out", str(out_dir)])
+    assert rc == 2
+
+    report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    found_rules = {f["rule_id"] for f in report_data["findings"]}
+    assert {"MRC001", "MRC002", "MRC003", "MRC006"}.issubset(found_rules)
+
+
+def test_git_diff_slicing_limits_audit_to_modified_files(tmp_path: Path):
+    repo = tmp_path / "git_demo"
+    shutil.copytree(FIXTURES / "py_clean_repo", repo)
+
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(repo), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "clean baseline"], cwd=str(repo), check=True, capture_output=True)
+
+    # Introduce a new test file with a tautological assertion
+    bad_new_test = repo / "tests" / "test_extra.py"
+    bad_new_test.write_text("def test_noop():\n    assert True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tests/test_extra.py"], cwd=str(repo), check=True)
+
+    out_dir = tmp_path / "diff_report"
+    rc = main(["scan", str(repo), "--diff", "HEAD", "--out", str(out_dir)])
+    assert rc == 2
+    report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert len(report_data["findings"]) == 1
+    assert report_data["findings"][0]["rule_id"] == "MRC006"
+    assert report_data["findings"][0]["file"] == "tests/test_extra.py"

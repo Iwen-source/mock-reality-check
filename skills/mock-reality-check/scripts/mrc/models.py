@@ -1,0 +1,121 @@
+"""Core data structures for mock-reality-check."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    name: str
+    type_tag: str  # "int", "float", "str", "bool", "list", "dict", "none", "any", "literal:..."
+    required: bool = True
+    literals: tuple[Any, ...] = ()
+
+
+@dataclass
+class SchemaSpec:
+    name: str
+    qualified_name: str
+    file: str
+    line: int
+    fields: dict[str, FieldSpec] = field(default_factory=dict)
+    strict_keys: bool = True  # True for dataclass/TypedDict/BaseModel/TS interface; False for heuristic dict
+    access_mode: str = "dict"  # "dict" (TypedDict / TS interface) or "attr" (dataclass / BaseModel / NamedTuple)
+
+
+@dataclass
+class ParamSpec:
+    name: str
+    kind: str  # "posonly", "pos_or_kw", "vararg", "kwonly", "kwarg"
+    has_default: bool = False
+    type_tag: str = "any"
+
+
+@dataclass
+class FuncSpec:
+    name: str
+    qualified_name: str  # e.g. "app.services.payment.charge_card" or "src/api/user.ts::fetchUser"
+    module_key: str
+    file: str
+    line: int
+    params: list[ParamSpec] = field(default_factory=list)
+    return_schema: str | None = None  # Name or qualified_name of SchemaSpec, or primitive tag
+    return_is_collection: bool = False
+    inferred_dict_keys: set[str] = field(default_factory=set)
+    is_method: bool = False
+
+
+@dataclass
+class PayloadValue:
+    kind: str  # "dict", "attr_bag", "partial_mock_bag", "list", "primitive", "unknown"
+    type_tag: str  # "dict", "list", "int", "float", "str", "bool", "none", "any"
+    literal_val: Any = None
+    dict_entries: dict[str, PayloadValue] = field(default_factory=dict)
+    list_items: list[PayloadValue] = field(default_factory=list)
+    line: int = 0
+
+
+@dataclass
+class CallAssertion:
+    pos_count: int
+    has_star_args: bool
+    kw_names: set[str]
+    has_double_star: bool
+    line: int
+
+
+@dataclass
+class Finding:
+    finding_id: str
+    rule_id: str
+    severity: str  # "HIGH" | "MED" | "LOW"
+    certainty: str  # "DEFINITE" | "POSSIBLE"
+    file: str
+    line: int
+    test_name: str
+    title: str
+    detail: str
+    target_ref: str | None = None  # e.g. "app/services/user.py:14"
+    fix_hint: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class MutantOutcome:
+    mutant_id: str
+    operator: str
+    file: str
+    line: int
+    original_line: str
+    mutated_line: str
+    status: str  # "KILLED" | "SURVIVED" | "TIMEOUT" | "ERROR"
+    duration_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class AuditSummary:
+    repo: str
+    scanned_source_files: int
+    scanned_test_files: int
+    indexed_functions: int
+    indexed_schemas: int
+    checked_mocks: int
+    checked_tests: int
+    findings: list[Finding] = field(default_factory=list)
+    mutants: list[MutantOutcome] = field(default_factory=list)
+    blindspots: list[str] = field(default_factory=list)
+
+    @property
+    def mutation_score(self) -> float | None:
+        valid = [m for m in self.mutants if m.status in ("KILLED", "SURVIVED", "TIMEOUT")]
+        if not valid:
+            return None
+        killed = sum(1 for m in valid if m.status in ("KILLED", "TIMEOUT"))
+        return round(killed / len(valid), 4)

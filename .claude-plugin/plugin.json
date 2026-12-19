@@ -1,0 +1,28 @@
+{
+  "name": "mock-reality-check",
+  "description": "Deterministically audit Python and TypeScript unit tests for hallucinated mock targets, return-schema drift, signature mismatches, hollow assertions, and surviving sandbox micro-mutants.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Iwen-source",
+    "url": "https://github.com/Iwen-source"
+  },
+  "homepage": "https://github.com/Iwen-source/mock-reality-check",
+  "repository": "https://github.com/Iwen-source/mock-reality-check",
+  "license": "MIT",
+  "keywords": [
+    "agent-skills",
+    "testing",
+    "mock-drift",
+    "mutation-testing",
+    "python",
+    "typescript",
+    "pytest",
+    "vitest",
+    "claude-code",
+    "deepseek-harness",
+    "dsh"
+  ],
+  "skills": [
+    "./skills/mock-reality-check"
+  ]
+}
