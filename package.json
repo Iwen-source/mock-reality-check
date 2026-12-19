@@ -1,7 +1,7 @@
 {
   "name": "mock-reality-check",
-  "version": "0.1.0",
-  "description": "Cross-client Agent Skill + DSH plugin: deterministically audit Python and TypeScript unit tests for hallucinated mock targets, return-schema drift, call-signature mismatches, hollow assertions, and surviving sandbox micro-mutants.",
+  "version": "0.1.1",
+  "description": "审查 Python 与部分 TypeScript/JavaScript 测试中的 Mock 契约漂移和弱断言，并通过运行测试检查微变异是否存活。",
   "type": "module",
   "main": "dsh/index.js",
   "exports": {
@@ -51,6 +51,9 @@
     "url": "https://github.com/Iwen-source/mock-reality-check/issues"
   },
   "homepage": "https://github.com/Iwen-source/mock-reality-check#readme",
+  "scripts": {
+    "test": "node --test tests/plugin/*.test.mjs"
+  },
   "dsh": {
     "manifestVersion": 1,
     "bundle": {

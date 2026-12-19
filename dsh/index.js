@@ -48,8 +48,12 @@ export function loadSkill(skillDir = SKILL_DIR) {
       'Deterministically audit unit tests for hallucinated mocks, schema drift, hollow assertions, and surviving micro-mutants.',
     whenToUse: meta.description || undefined,
     source: 'custom',
+    path: join(skillDir, 'SKILL.md'),
+    resourceBase: { kind: 'directory', path: skillDir },
     invocation: { modelInvocable: true, userInvocable: true },
-    content,
+    content: `本次安装的 Skill 根目录（JSON 字符串）：${JSON.stringify(portable)}。\n` +
+      'scripts/ 和 references/ 均相对此目录；业务仓库是单独的审查目标。\n' +
+      '静态扫描需要 Python 3.10+；mutate/verify 还会执行目标项目的测试，需要项目依赖和可信代码。工作副本不是安全隔离环境。\n\n' + content,
   }
 }
 
@@ -107,4 +111,6 @@ export function apply(ctx) {
   }
   remember(ctx.skills, name)
   remember(ctx.skills, skill.name)
+  // 卸载时释放幂等记录，使同一宿主注册表能够重新加载插件。
+  ctx.effect?.(() => () => registeredByName.delete(ctx.skills))
 }

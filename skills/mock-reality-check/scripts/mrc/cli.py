@@ -20,6 +20,10 @@ SEVERITY_RANK = {"LOW": 1, "MED": 2, "HIGH": 3}
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 兼顾脚本和 wheel 的 mrc 入口，避免 Windows 重定向输出采用 ASCII/CP1252。
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = _build_parser()
     args = parser.parse_args(argv)
 

@@ -5,14 +5,14 @@
     "url": "https://github.com/Iwen-source"
   },
   "metadata": {
-    "description": "Deterministic Mock-Contract Drift & Sandbox Micro-Mutation Test Auditor for AI Coding Agents.",
-    "version": "0.1.0"
+    "description": "审查 Python 与 TypeScript/JavaScript 测试中可识别的 Mock 契约、调用断言和弱断言，按授权执行有限微变异并生成源码证据报告。",
+    "version": "0.1.1"
   },
   "plugins": [
     {
       "name": "mock-reality-check",
-      "description": "Audit Python and TypeScript unit tests for hallucinated mock targets, return-schema drift, signature mismatches, hollow assertions, and surviving sandbox micro-mutants.",
-      "version": "0.1.0",
+      "description": "审查 Python 与 TypeScript/JavaScript 测试中可识别的 Mock 契约、调用断言和弱断言，按授权执行有限微变异并生成源码证据报告。",
+      "version": "0.1.1",
       "author": {
         "name": "Iwen-source",
         "url": "https://github.com/Iwen-source"

@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "mock-reality-check"
-version = "0.1.0"
-description = "Deterministic Mock-Contract Drift & Isolated Sandbox Micro-Mutation Test Auditor for Python and TypeScript"
+version = "0.1.1"
+description = "审查 Python 与 TypeScript 测试中的 Mock 契约、断言与有限微变异结果"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

@@ -42,6 +42,9 @@ jobs:
       - name: Run unit & E2E test suite
         run: python -m pytest -v
 
+      - name: 插件注册、真实打包搬移与包内 CLI 验收
+        run: npm test --cache .cache/npm
+
       - name: Build wheel & verify CLI entrypoint
         if: runner.os == 'Linux' && matrix.python == '3.12'
         run: |

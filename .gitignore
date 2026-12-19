@@ -10,3 +10,5 @@ build/
 venv/
 node_modules/
 .mrc/
+.cache/
+*.tgz

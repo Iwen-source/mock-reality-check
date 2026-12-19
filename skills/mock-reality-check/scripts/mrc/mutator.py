@@ -1,4 +1,4 @@
-"""Isolated sandbox micro-mutation runner (MRC007: detects fake green tests)."""
+"""工作副本微变异执行器；部分资源可能共享，不提供安全隔离。"""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def run_micro_mutations(
     max_mutants: int = 20,
     start_seq: int = 1,
 ) -> tuple[list[MutantOutcome], list[Finding]]:
-    """Run targeted single-line mutants inside an isolated sandbox directory (never modifies user repo)."""
+    """在工作副本改写目标源文件并运行测试；测试副作用仍可触及共享资源。"""
     root = layout.root
     sources = target_files if target_files else (layout.py_sources + layout.ts_sources)
     if changed_lines is not None and not target_files:
@@ -62,7 +62,7 @@ def run_micro_mutations(
     if not cmd:
         raise RuntimeError("未检测到可执行的测试运行器（pytest / unittest / vitest / jest），请通过 --cmd 指定测试命令。")
 
-    # Ensure sandbox lives strictly under the requested non-C path with unique run folder
+    # 在调用方指定的目录下创建独立运行文件夹。
     run_sandbox = sandbox_root / f"run_{os.getpid()}_{int(time.time() * 1000)}"
     sandbox_work = run_sandbox / "repo"
     sandbox_tmp = run_sandbox / "tmp"
@@ -177,7 +177,7 @@ def run_micro_mutations(
 
 
 def _safe_cleanup_sandbox(run_sandbox: Path, junctions: list[Path]) -> None:
-    """Safely detach NTFS junctions via os.rmdir() BEFORE rmtree (critical on Python <3.12 Windows!)."""
+    """先摘除已记录的目录链接，再清理工作副本；这不构成不可信测试隔离。"""
     for jpath in junctions:
         try:
             if jpath.exists() or jpath.is_symlink():
