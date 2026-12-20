@@ -117,6 +117,7 @@ class AuditSummary:
     mutants: list[MutantOutcome] = field(default_factory=list)
     blindspots: list[str] = field(default_factory=list)
     mutation_meta: dict[str, Any] = field(default_factory=dict)
+    report_meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_unknowns(self) -> int:

@@ -3,9 +3,20 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from .models import AuditSummary
+
+
+def _md_code_span(text: str, escape_pipe: bool = False) -> str:
+    """Wrap text in a Markdown inline code span that safely handles embedded backticks and table pipes."""
+    s = text.replace("|", "\\|") if escape_pipe else text
+    runs = re.findall(r"`+", s)
+    fence_len = (max(len(r) for r in runs) + 1) if runs else 1
+    fence = "`" * fence_len
+    pad = " " if s.startswith("`") or s.endswith("`") else ""
+    return f"{fence}{pad}{s}{pad}{fence}"
 
 RULE_CATALOG: dict[str, dict[str, str]] = {
     "MRC001": {
@@ -62,6 +73,7 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
     executed_mutants = counts["KILLED"] + counts["SURVIVED"] + counts["TIMEOUT"] + counts["ERROR"]
 
     payload = {
+        "report_meta": summary.report_meta,
         "repo": summary.repo,
         "metrics": {
             "scanned_source_files": summary.scanned_source_files,
@@ -103,13 +115,23 @@ def render_markdown(summary: AuditSummary) -> str:
     lines: list[str] = [
         "# Mock 契约漂移与测试真伪审计报告",
         "",
+    ]
+    if summary.report_meta:
+        rm = summary.report_meta
+        diff_part = f" | Diff 基线：`{rm['diff_ref']}`" if rm.get("diff_ref") else ""
+        lines.append(
+            f"> 工具版本：`{rm.get('tool_version', 'unknown')}` | Schema：`{rm.get('schema_version', '1.1')}` | "
+            f"命令：`{rm.get('command', '')}` | 生成时间：`{rm.get('generated_at', '')}`{diff_part}"
+        )
+        lines.append("")
+    lines.extend([
         "## 1. 扫描概览",
         "",
-        f"- 仓库路径：`{summary.repo}`",
+        f"- 仓库：`{summary.repo}`",
         f"- 索引业务源文件：`{summary.scanned_source_files}`（提取函数/方法 `{summary.indexed_functions}` 个，结构化契约 `{summary.indexed_schemas}` 个）",
         f"- 审计测试文件：`{summary.scanned_test_files}`（检查测试用例 `{summary.checked_tests}` 个，尝试检查 Mock 站点 `{summary.checked_mocks}` 处 / 成功解析契约 `{summary.resolved_mocks}` 处，未解析/未知项 `{summary.total_unknowns}` 处）",
         f"- 检出问题总数：`{len(summary.findings)}`（HIGH: `{high_cnt}`，MED: `{med_cnt}`）",
-    ]
+    ])
     if summary.mutants:
         counts = summary.mutation_counts
         executed = counts["KILLED"] + counts["SURVIVED"] + counts["TIMEOUT"] + counts["ERROR"]
@@ -175,10 +197,10 @@ def render_markdown(summary: AuditSummary) -> str:
     if summary.mutants:
         lines.extend(["## 3. 微变异执行明细", "", "| ID | 算子 | 位置 | 状态 | 退出码 | 原始代码 | 变异后代码 | 耗时 |", "|---|---|---|---|---|---|---|---|"])
         for m in summary.mutants:
-            orig_c = m.original_line.replace("|", "\\|")
-            mut_c = m.mutated_line.replace("|", "\\|")
+            orig_c = _md_code_span(m.original_line, escape_pipe=True)
+            mut_c = _md_code_span(m.mutated_line, escape_pipe=True)
             ec_str = str(m.exit_code) if m.exit_code is not None else "-"
-            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{ec_str}` | `{orig_c}` | `{mut_c}` | {m.duration_ms}ms |")
+            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{ec_str}` | {orig_c} | {mut_c} | {m.duration_ms}ms |")
         lines.append("")
         detail_mutants = [m for m in summary.mutants if m.status in ("SURVIVED", "ERROR", "TIMEOUT") and (m.output_tail or m.classification_note)]
         if detail_mutants:

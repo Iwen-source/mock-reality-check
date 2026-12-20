@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
+from . import __version__
 from .discover import RepoLayout, discover_repo, git_changed_lines
 from .models import AuditSummary, Finding
 from .mutator import BaselineFailureError, DEFAULT_MAX_MUTANT_TIMEOUT, run_micro_mutations
@@ -219,8 +221,17 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     for idx_f, item in enumerate(findings, start=1):
         item.finding_id = f"F-{idx_f:03d}"
 
+    report_meta = {
+        "schema_version": "1.1",
+        "tool_version": __version__,
+        "command": args.command,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "diff_ref": args.diff if getattr(args, "diff", None) else None,
+        "determinism_scope": "static_scan_only",
+    }
+
     summary = AuditSummary(
-        repo=repo_root.as_posix(),
+        repo=repo_root.name or ".",
         scanned_source_files=len(layout.py_sources) + len(layout.ts_sources),
         scanned_test_files=len(layout.py_tests) + len(layout.ts_tests),
         indexed_functions=indexed_funcs,
@@ -233,6 +244,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         mutants=mutants,
         blindspots=blindspots,
         mutation_meta=mutation_meta,
+        report_meta=report_meta,
     )
     md_path, json_path = write_reports(summary, out_dir)
 
@@ -255,6 +267,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 def _resolve_rel_file(root: Path, raw_path: str) -> Path:
     p = Path(raw_path)
     resolved = p.resolve() if p.is_absolute() else (root / p).resolve()
+    try:
+        resolved.relative_to(root.resolve())
+    except ValueError as exc:
+        raise RuntimeError(f"指定文件必须位于目标仓库目录内：{raw_path}") from exc
     if not resolved.is_file():
         raise RuntimeError(f"指定文件不存在：{raw_path}")
     return resolved

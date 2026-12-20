@@ -117,8 +117,12 @@ def audit_ts_tests(
         fix_hint: str = "",
     ) -> None:
         nonlocal seq
-        if changed_lines is not None and rel_file not in changed_lines:
-            return
+        if changed_lines is not None:
+            if rel_file not in changed_lines:
+                return
+            allowed_lines = changed_lines[rel_file]
+            if allowed_lines and line not in allowed_lines:
+                return
         result.findings.append(
             Finding(
                 finding_id=f"F-{seq:03d}",

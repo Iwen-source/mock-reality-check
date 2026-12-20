@@ -118,6 +118,9 @@ def audit_python_tests(
         if changed_lines is not None:
             if rel_file not in changed_lines:
                 return
+            allowed_lines = changed_lines[rel_file]
+            if allowed_lines and line not in allowed_lines:
+                return
         result.findings.append(
             Finding(
                 finding_id=f"F-{seq:03d}",
