@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import difflib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -102,6 +103,11 @@ def audit_python_tests(
     result = PyAuditResult()
     seq = 1
 
+    changed_source_files: set[str] = set()
+    if changed_lines is not None:
+        indexed_source_files = {f.file for f in index.functions.values()} | {s.file for s in index.schemas.values()}
+        changed_source_files = set(changed_lines.keys()) & indexed_source_files
+
     def add_finding(
         rule_id: str,
         severity: str,
@@ -116,11 +122,21 @@ def audit_python_tests(
     ) -> None:
         nonlocal seq
         if changed_lines is not None:
-            if rel_file not in changed_lines:
-                return
-            allowed_lines = changed_lines[rel_file]
-            if allowed_lines and line not in allowed_lines:
-                return
+            # Keep contract-drift findings triggered by a modified source file even when the test file itself was untouched.
+            target_file = target_ref.split(":")[0] if target_ref and ":" in target_ref else None
+            hit_changed_source = (
+                rule_id in ("MRC001", "MRC002", "MRC003")
+                and (
+                    (target_file is not None and target_file in changed_source_files)
+                    or (target_file is None and bool(changed_source_files) and rule_id == "MRC001")
+                )
+            )
+            if not hit_changed_source:
+                if rel_file not in changed_lines:
+                    return
+                allowed_lines = changed_lines[rel_file]
+                if allowed_lines and line not in allowed_lines:
+                    return
         result.findings.append(
             Finding(
                 finding_id=f"F-{seq:03d}",
@@ -140,7 +156,7 @@ def audit_python_tests(
 
     for path in test_files:
         rel = path.resolve().relative_to(root.resolve()).as_posix()
-        if changed_lines is not None and rel not in changed_lines:
+        if changed_lines is not None and rel not in changed_lines and not changed_source_files:
             continue
         try:
             src = path.read_text(encoding="utf-8", errors="replace")
@@ -173,7 +189,7 @@ def audit_python_tests(
     # P1-01: Audit conftest.py files for mock configuration (skip assertion-hollowness rules)
     for cf_path in conftest_files or []:
         rel = cf_path.resolve().relative_to(root.resolve()).as_posix()
-        if changed_lines is not None and rel not in changed_lines:
+        if changed_lines is not None and rel not in changed_lines and not changed_source_files:
             continue
         try:
             src = cf_path.read_text(encoding="utf-8", errors="replace")
@@ -325,7 +341,26 @@ def _audit_single_test(
                 f"模块 `{mod_part}` 中既未定义也未导入符号 `{attr_part}`，Mock 命中了不存在的幻觉符号或已重构的旧路径。{create_note}",
                 fix_hint="检查被测模块实际导入的符号名，并添加 `autospec=True` 防止静默伪造属性。",
             )
+            result.unresolved_targets += 1
             return None
+
+        if not is_internal and not exists:
+            typo_pkg = _find_typo_internal_top_pkg(target_path, index)
+            if typo_pkg:
+                top_given = target_path.split(".")[0]
+                add_finding(
+                    "MRC001",
+                    "HIGH",
+                    "POSSIBLE",
+                    rel_file,
+                    line,
+                    test_label,
+                    f"疑似拼错仓库包名的幽灵 Patch：`{target_path}`（`{top_given}` -> 疑似 `{typo_pkg}`）",
+                    f"Patch 顶层模块 `{top_given}` 不在仓库模块与常见外部库列表中，且与仓库内顶层包 `{typo_pkg}` 高度相似。",
+                    fix_hint=f"核对是否将 `{typo_pkg}` 拼写为 `{top_given}`。",
+                )
+                result.unresolved_targets += 1
+                return None
 
         if is_internal and not has_spec:
             tref = f"{fspec.file}:{fspec.line}" if fspec else None
@@ -686,6 +721,18 @@ def _is_internal_target(target_path: str, index: PyRepoIndex) -> bool:
     if top in EXTERNAL_PREFIXES:
         return False
     return False
+
+
+def _find_typo_internal_top_pkg(target_path: str, index: PyRepoIndex) -> str | None:
+    """Detect probable misspelled top-level repo package names without false-flagging third-party libraries."""
+    top = target_path.split(".")[0]
+    if not top or top in EXTERNAL_PREFIXES or len(top) < 3:
+        return None
+    known_tops = sorted({m.split(".")[0] for m in index.known_modules if m})
+    if top in known_tops:
+        return None
+    matches = difflib.get_close_matches(top, known_tops, n=1, cutoff=0.72)
+    return matches[0] if matches else None
 
 
 def _call_has_create_true(call: ast.Call) -> bool:

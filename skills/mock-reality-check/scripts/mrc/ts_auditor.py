@@ -104,6 +104,11 @@ def audit_ts_tests(
     seq = start_seq
     ts_aliases = load_tsconfig_path_aliases(root)
 
+    changed_source_files: set[str] = set()
+    if changed_lines is not None:
+        indexed_ts_files = {f.file for f in index.functions.values()} | {s.file for s in index.schemas.values()}
+        changed_source_files = set(changed_lines.keys()) & indexed_ts_files
+
     def add_finding(
         rule_id: str,
         severity: str,
@@ -118,11 +123,20 @@ def audit_ts_tests(
     ) -> None:
         nonlocal seq
         if changed_lines is not None:
-            if rel_file not in changed_lines:
-                return
-            allowed_lines = changed_lines[rel_file]
-            if allowed_lines and line not in allowed_lines:
-                return
+            target_file = target_ref.split(":")[0] if target_ref and ":" in target_ref else None
+            hit_changed_source = (
+                rule_id in ("MRC001", "MRC002", "MRC003")
+                and (
+                    (target_file is not None and target_file in changed_source_files)
+                    or (target_file is None and bool(changed_source_files) and rule_id == "MRC001")
+                )
+            )
+            if not hit_changed_source:
+                if rel_file not in changed_lines:
+                    return
+                allowed_lines = changed_lines[rel_file]
+                if allowed_lines and line not in allowed_lines:
+                    return
         result.findings.append(
             Finding(
                 finding_id=f"F-{seq:03d}",
@@ -142,7 +156,7 @@ def audit_ts_tests(
 
     for path in test_files:
         rel = path.resolve().relative_to(root.resolve()).as_posix()
-        if changed_lines is not None and rel not in changed_lines:
+        if changed_lines is not None and rel not in changed_lines and not changed_source_files:
             continue
         raw = path.read_text(encoding="utf-8", errors="replace")
         clean = strip_ts_comments(raw)

@@ -18,6 +18,14 @@ def _md_code_span(text: str, escape_pipe: bool = False) -> str:
     pad = " " if s.startswith("`") or s.endswith("`") else ""
     return f"{fence}{pad}{s}{pad}{fence}"
 
+
+def _md_fenced_block(text: str, lang: str = "text") -> list[str]:
+    """Wrap text in a Markdown fenced code block whose fence cannot be broken by embedded backticks."""
+    runs = re.findall(r"`+", text)
+    fence_len = max(3, (max(len(r) for r in runs) + 1) if runs else 3)
+    fence = "`" * fence_len
+    return [f"{fence}{lang}", text, fence]
+
 RULE_CATALOG: dict[str, dict[str, str]] = {
     "MRC001": {
         "name": "GHOST_PATCH_TARGET（幽灵 Patch / Spy 目标）",
@@ -151,11 +159,14 @@ def render_markdown(summary: AuditSummary) -> str:
                 f"- 变异采样覆盖：从 `{total_cands}` 个候选中按文件轮询抽取 `{len(summary.mutants)}` 个，"
                 f"覆盖业务源文件 `{cov_files}/{tot_files}` 个。"
             )
+        if summary.mutation_meta.get("inconclusive_mutation"):
+            lines.append("- **警告**：本次变异无有效结论（全部变异体均为 TIMEOUT / ERROR / SKIPPED），不构成有效变异验证。")
     elif summary.mutation_meta.get("baseline_failed"):
         lines.append("- **变异未执行：基线测试失败**（静态审计发现已保留；请先修复基线测试或通过 `--env` 放行必需环境变量）。")
         base_tail = summary.mutation_meta.get("baseline_output_tail") or ""
         if base_tail:
-            lines.extend(["", "```text", str(base_tail), "```"])
+            lines.append("")
+            lines.extend(_md_fenced_block(str(base_tail)))
     elif summary.mutation_meta.get("zero_candidates"):
         lines.append("- **警告**：未生成有效变异候选，本报告不构成变异验证。")
     if summary.mutation_meta:
@@ -166,7 +177,9 @@ def render_markdown(summary: AuditSummary) -> str:
             lines.append(f"- 透传环境变量名（仅名称，不含值）：`{', '.join(passed_envs)}`")
         shared_dirs = summary.mutation_meta.get("shared_dirs") or []
         if shared_dirs:
-            lines.append(f"- 链接共享目录（测试写入会落回原仓库，可用 `--no-share` 禁用）：`{', '.join(shared_dirs)}`")
+            lines.append(f"- 链接共享目录（测试写入会落回原仓库，默认不共享，由 `--share-deps` 开启）：`{', '.join(shared_dirs)}`")
+        else:
+            lines.append("- 共享目录策略：默认全复制模式（不链接原仓库目录，不写回原仓库）。")
         dotenv_skipped = summary.mutation_meta.get("dotenv_skipped") or []
         if dotenv_skipped:
             lines.append(f"- 默认排除的 `.env*` 文件：`{', '.join(dotenv_skipped)}`")
@@ -174,7 +187,7 @@ def render_markdown(summary: AuditSummary) -> str:
             lines.append("- 注意：已启用 `--copy-dotenv`，`.env*` 文件已复制到工作副本中。")
         skipped_paths = summary.mutation_meta.get("skipped_paths") or []
         if skipped_paths:
-            lines.append(f"- 超出单文件复制阈值而跳过的文件：`{', '.join(skipped_paths)}`")
+            lines.append(f"- 工作副本中跳过的目录/文件：`{', '.join(skipped_paths)}`")
 
     lines.extend(["", "## 2. 问题清单", ""])
     if not summary.findings:
@@ -209,9 +222,7 @@ def render_markdown(summary: AuditSummary) -> str:
                 note_part = f"（{m.classification_note}）" if m.classification_note else ""
                 lines.append(f"#### `{m.mutant_id}` [{m.status}] `{m.file}:{m.line}`{note_part}")
                 if m.output_tail:
-                    lines.append("```text")
-                    lines.append(m.output_tail)
-                    lines.append("```")
+                    lines.extend(_md_fenced_block(m.output_tail))
                 lines.append("")
 
     if summary.blindspots or summary.total_unknowns > 0:

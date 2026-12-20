@@ -118,10 +118,10 @@ def py_module_names(root: Path, file_path: Path) -> list[str]:
 
 
 def git_changed_lines(root: Path, base_ref: str) -> dict[str, set[int]]:
-    """Parse `git diff -U0 <base_ref> --` plus untracked files into {rel_posix_path: {line_numbers}}."""
+    """Parse `git -c core.quotepath=false diff -U0 <base_ref> --` plus untracked files into {rel_posix_path: {line_numbers}}."""
     if not base_ref or base_ref.startswith("-"):
         raise RuntimeError(f"非法的 Git ref（不能以 '-' 开头）：{base_ref!r}")
-    cmd = ["git", "-C", str(root), "diff", "-U0", base_ref, "--"]
+    cmd = ["git", "-c", "core.quotepath=false", "-C", str(root), "diff", "-U0", base_ref, "--"]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     if proc.returncode != 0:
         raise RuntimeError(f"git diff failed for ref '{base_ref}': {proc.stderr.strip()}")
@@ -144,9 +144,9 @@ def git_changed_lines(root: Path, base_ref: str) -> dict[str, set[int]]:
             if count > 0:
                 changed.setdefault(current_file, set()).update(range(start, start + count))
 
-    # Also include untracked non-ignored files so newly added tests are not silently skipped
+    # Also include untracked non-ignored files (with core.quotepath=false for Unicode/Chinese paths)
     ls_proc = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
+        ["git", "-c", "core.quotepath=false", "-C", str(root), "ls-files", "--others", "--exclude-standard"],
         capture_output=True,
         text=True,
         encoding="utf-8",

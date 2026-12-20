@@ -51,15 +51,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    for cmd_name, help_text in (
-        ("scan", "Static AST audit for hallucinated mocks, schema drift, and hollow assertions (MRC001-MRC006)"),
-        ("mutate", "Working-copy (non-isolated) micro-mutation audit on trusted repos to expose fake green tests (MRC007)"),
-        ("verify", "Run both static AST contract scan and working-copy (non-isolated) micro-mutation audit on trusted repos"),
+    for cmd_name, help_text, desc_text in (
+        (
+            "scan",
+            "Static AST audit for hallucinated mocks, schema drift, and hollow assertions (MRC001-MRC006)",
+            "Static audit (reads source and tests only; never executes target project code).",
+        ),
+        (
+            "mutate",
+            "Working-copy (non-isolated) micro-mutation audit on trusted repos to expose fake green tests (MRC007)",
+            "WARNING: Runs project tests in a working copy (NOT a security sandbox; inherits current user permissions and network). Run ONLY on trusted repos.",
+        ),
+        (
+            "verify",
+            "Run both static AST contract scan and working-copy (non-isolated) micro-mutation audit on trusted repos",
+            "WARNING: Runs static scan plus project tests in a working copy (NOT a security sandbox; inherits current user permissions and network). Run ONLY on trusted repos.",
+        ),
     ):
-        sp = sub.add_parser(cmd_name, help=help_text)
+        sp = sub.add_parser(cmd_name, help=help_text, description=desc_text)
         sp.add_argument("repo", help="Path to target repository")
         sp.add_argument("--out", help="Output report directory (default: <repo>/.mrc/report)")
-        sp.add_argument("--diff", help="Only audit files/lines changed since git ref (e.g. HEAD or main)")
+        sp.add_argument("--diff", help="Only audit files/lines changed since git ref (e.g. HEAD or main; keeps drift caused by changed source contracts)")
         sp.add_argument("--fail-on", choices=["HIGH", "MED", "LOW"], default="HIGH", help="Blocking severity threshold")
         sp.add_argument("--json-stdout", action="store_true", help="Print JSON summary to stdout")
         if cmd_name in ("mutate", "verify"):
@@ -71,7 +83,7 @@ def _build_parser() -> argparse.ArgumentParser:
                 "--max-mutant-timeout",
                 type=float,
                 default=DEFAULT_MAX_MUTANT_TIMEOUT,
-                help=f"Per-mutant timeout cap in seconds (default: {int(DEFAULT_MAX_MUTANT_TIMEOUT)}s)",
+                help=f"Per-mutant timeout cap in seconds (default: {int(DEFAULT_MAX_MUTANT_TIMEOUT)}s; baseline capped at min(this, 60s))",
             )
             sp.add_argument(
                 "--mutation-budget",
@@ -87,9 +99,14 @@ def _build_parser() -> argparse.ArgumentParser:
                 help="Allowlist an extra environment variable name to pass to test subprocesses (repeatable; values are never logged)",
             )
             sp.add_argument(
+                "--share-deps",
+                action="store_true",
+                help="Opt in to linking root node_modules/.cache/.turbo to speed up copy (WARNING: test writes to shared dirs affect original repo)",
+            )
+            sp.add_argument(
                 "--no-share",
                 action="store_true",
-                help="Copy node_modules/.cache/.turbo instead of linking them (prevents any shared-directory writeback)",
+                help="Deprecated (now the default): copy root node_modules/.cache/.turbo instead of linking",
             )
             sp.add_argument(
                 "--copy-dotenv",
@@ -187,6 +204,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         target_paths = [_resolve_rel_file(repo_root, t) for t in args.target] if getattr(args, "target", None) else None
         test_paths = [_resolve_rel_file(repo_root, t) for t in args.tests] if getattr(args, "tests", None) else None
         sandbox_dir = out_dir.parent / ".sandbox"
+        share_deps = bool(getattr(args, "share_deps", False)) and not bool(getattr(args, "no_share", False))
         try:
             mutants, mut_findings, mutation_meta = run_micro_mutations(
                 layout=layout,
@@ -198,18 +216,24 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 max_mutants=max_mutants,
                 start_seq=len(findings) + 1,
                 extra_env_names=getattr(args, "env", None),
-                no_share=bool(getattr(args, "no_share", False)),
+                no_share=not share_deps,
                 copy_dotenv=bool(getattr(args, "copy_dotenv", False)),
                 max_mutant_timeout=max_mutant_timeout,
                 mutation_budget=mutation_budget,
             )
             if not mutants:
                 mutation_meta["zero_candidates"] = True
+            else:
+                k_cnt = sum(1 for m in mutants if m.status == "KILLED")
+                s_cnt = sum(1 for m in mutants if m.status == "SURVIVED")
+                if k_cnt == 0 and s_cnt == 0:
+                    mutation_meta["inconclusive_mutation"] = True
             findings.extend(mut_findings)
         except BaselineFailureError as exc:
             baseline_failed = True
             baseline_err_msg = str(exc)
             mutation_meta = {
+                **exc.meta,
                 "working_copy_isolated": False,
                 "baseline_failed": True,
                 "baseline_exit_code": exc.exit_code,
@@ -261,6 +285,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         findings,
         args.fail_on,
         zero_candidates=bool(mutation_meta.get("zero_candidates")),
+        inconclusive_mutation=bool(mutation_meta.get("inconclusive_mutation")),
     )
 
 
@@ -311,13 +336,18 @@ def _print_concise_summary(summary: AuditSummary, md_path: Path) -> None:
     )
 
 
-def _compute_exit_code(findings: list[Finding], fail_on: str, zero_candidates: bool = False) -> int:
+def _compute_exit_code(
+    findings: list[Finding],
+    fail_on: str,
+    zero_candidates: bool = False,
+    inconclusive_mutation: bool = False,
+) -> int:
     threshold = SEVERITY_RANK[fail_on]
     if any(SEVERITY_RANK.get(f.severity, 0) >= threshold for f in findings):
         return 2
     if any(SEVERITY_RANK.get(f.severity, 0) >= SEVERITY_RANK["MED"] for f in findings):
         return 1
-    if zero_candidates:
+    if zero_candidates or inconclusive_mutation:
         return 1
     return 0
 

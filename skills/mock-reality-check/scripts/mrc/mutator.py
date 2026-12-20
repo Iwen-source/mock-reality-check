@@ -47,13 +47,77 @@ DEFAULT_MAX_MUTANT_TIMEOUT = 120.0
 SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
 
 
-class BaselineFailureError(RuntimeError):
-    """Raised when baseline test execution fails or times out before mutation."""
+_INFRA_ERROR_RE = re.compile(
+    r"(?:ERROR collecting|Interrupted: \d+ errors? during collection|"
+    r"fixture ['\"][^'\"]+['\"] not found|"
+    r"SyntaxError:|IndentationError:|ImportError:|ModuleNotFoundError:|"
+    r"ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_FILE_EXTENSION|"
+    r"Cannot find module|Transform failed|Failed to load url|"
+    r"MemoryError|ENOMEM|FATAL ERROR:.*heap limit|Killed\b|"
+    r"\bTS\d{4}:)",
+    re.IGNORECASE,
+)
 
-    def __init__(self, message: str, exit_code: int | None = None, output_tail: str = "") -> None:
+_ASSERTION_FAIL_RE = re.compile(
+    r"(?:AssertionError|AssertionFailed|Assertion\b|\bFAIL\b|\bFAILED\b|not ok\b|✖|Expected\b|assert\s)",
+    re.IGNORECASE,
+)
+
+_SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
+    (
+        re.compile(r"((?:api[_-]?key|secret|token|password|passwd|auth)\s*[=:]\s*['\"]?)([^\s'\",;]{6,})", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def _sanitize_output_tail(text: str) -> str:
+    """Redact common credential/token patterns before persisting test output into reports."""
+    cleaned = text
+    for pat, repl in _SECRET_REDACT_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
+
+
+def _tail_output(stdout: str, stderr: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -> str:
+    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part).strip()
+    combined = _sanitize_output_tail(combined)
+    if len(combined) <= limit:
+        return combined
+    prefix = "...[truncated]...\n"
+    return prefix + combined[-(limit - len(prefix)) :]
+
+
+def _classify_mutant_failure(returncode: int, output: str, cmd: list[str]) -> tuple[str, str]:
+    """Heuristically separate test assertion failures (KILLED) from collection/compile/OOM/infra errors (ERROR)."""
+    is_pytest = any("pytest" in part.lower() for part in cmd)
+    if is_pytest and returncode in (2, 3, 4, 5):
+        return "ERROR", f"[POSSIBLE] heuristic: pytest exit={returncode} indicates collection/usage/internal error"
+    if _INFRA_ERROR_RE.search(output):
+        return "ERROR", "[POSSIBLE] heuristic: output matches syntax/import/collection/fixture/OOM error pattern"
+    if not is_pytest:
+        if _ASSERTION_FAIL_RE.search(output):
+            return "KILLED", "[POSSIBLE] heuristic: non-pytest runner exited non-zero with assertion/test failure output"
+        return "ERROR", "[POSSIBLE] heuristic: non-pytest runner exited non-zero without assertion failure signature; verify output_tail"
+    return "KILLED", ""
+
+
+class BaselineFailureError(RuntimeError):
+    """Raised when baseline test execution fails, times out, or no runner is detected."""
+
+    def __init__(
+        self,
+        message: str,
+        exit_code: int | None = None,
+        output_tail: str = "",
+        meta: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.exit_code = exit_code
         self.output_tail = output_tail
+        self.meta = meta or {}
 
 
 def _run_with_group_timeout(
@@ -135,35 +199,6 @@ def _decode_source_bytes(raw: bytes) -> tuple[str, str]:
             continue
     return raw.decode("utf-8", errors="replace"), "utf-8"
 
-_INFRA_ERROR_RE = re.compile(
-    r"(?:ERROR collecting|Interrupted: \d+ errors? during collection|"
-    r"SyntaxError:|IndentationError:|ImportError:|ModuleNotFoundError:|"
-    r"Cannot find module|Transform failed|Failed to load url|"
-    r"\bTS\d{4}:)",
-    re.IGNORECASE,
-)
-
-
-def _tail_output(stdout: str, stderr: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -> str:
-    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part).strip()
-    if len(combined) <= limit:
-        return combined
-    prefix = "...[truncated]...\n"
-    return prefix + combined[-(limit - len(prefix)) :]
-
-
-def _classify_mutant_failure(returncode: int, output: str, cmd: list[str]) -> tuple[str, str]:
-    """Heuristically separate test assertion failures (KILLED) from collection/compile/infra errors (ERROR)."""
-    is_pytest = any("pytest" in part.lower() for part in cmd)
-    if is_pytest and returncode in (2, 3, 4, 5):
-        return "ERROR", f"heuristic: pytest exit={returncode} indicates collection/usage/internal error"
-    if _INFRA_ERROR_RE.search(output):
-        return "ERROR", "heuristic: output matches syntax/import/collection/compile error pattern"
-    if not is_pytest:
-        return "KILLED", "heuristic: non-zero exit from non-pytest runner; verify output_tail"
-    return "KILLED", ""
-
-
 @dataclass(frozen=True)
 class CandidateMutant:
     operator: str
@@ -183,7 +218,7 @@ def run_micro_mutations(
     max_mutants: int = 20,
     start_seq: int = 1,
     extra_env_names: list[str] | None = None,
-    no_share: bool = False,
+    no_share: bool = True,
     copy_dotenv: bool = False,
     max_mutant_timeout: float = DEFAULT_MAX_MUTANT_TIMEOUT,
     mutation_budget: float = 0.0,
@@ -214,6 +249,7 @@ def run_micro_mutations(
     meta: dict[str, Any] = {
         "working_copy_isolated": False,
         "no_share": no_share,
+        "share_deps": not no_share,
         "copy_dotenv": copy_dotenv,
         "passed_env_names": [],
         "shared_dirs": [],
@@ -230,9 +266,17 @@ def run_micro_mutations(
     if not candidates:
         return [], [], meta
 
-    cmd = _resolve_test_command(layout, test_files, custom_cmd, target_files=target_files or sorted_sources)
+    try:
+        cmd = _resolve_test_command(layout, test_files, custom_cmd, target_files=target_files or sorted_sources)
+    except RuntimeError as exc:
+        raise BaselineFailureError(str(exc), exit_code=None, output_tail="", meta=meta) from exc
     if not cmd:
-        raise RuntimeError("未检测到可执行的测试运行器（pytest / vitest / jest），请通过 --cmd 指定测试命令。")
+        raise BaselineFailureError(
+            "未检测到可执行的测试运行器（pytest / vitest / jest），请通过 --cmd 指定测试命令。",
+            exit_code=None,
+            output_tail="",
+            meta=meta,
+        )
 
     # 在调用方指定的目录下创建独立运行文件夹。
     run_sandbox = sandbox_root / f"run_{os.getpid()}_{int(time.time() * 1000)}"
@@ -268,6 +312,7 @@ def run_micro_mutations(
                 f"基线测试超时（>{baseline_timeout:.1f}s），无法执行变异审计。",
                 exit_code=None,
                 output_tail=out_tail,
+                meta=meta,
             ) from exc
         base_sec = time.perf_counter() - t0
         if base_rc != 0:
@@ -277,6 +322,7 @@ def run_micro_mutations(
                 f"（提示：默认仅透传必需环境变量且不复制 .env*，若测试依赖特定环境变量请使用 --env NAME 放行，或使用 --copy-dotenv）：\n{out_tail}",
                 exit_code=base_rc,
                 output_tail=out_tail,
+                meta=meta,
             )
 
         per_timeout = min(max_mutant_timeout, max(5.0, base_sec * 4.0))
@@ -317,10 +363,8 @@ def run_micro_mutations(
             # Remove stale bytecode cache for mutated file so Python re-compiles immediately
             _purge_pyc_for(sfile)
 
+            # Keep per-mutant timeout stable (do not artificially shrink to cause budget-dependent TIMEOUT drift)
             eff_timeout = per_timeout
-            if mutation_budget > 0:
-                rem = max(0.5, mutation_budget - (time.perf_counter() - budget_start))
-                eff_timeout = min(per_timeout, rem)
 
             mt0 = time.perf_counter()
             exit_code: int | None = None
@@ -447,16 +491,26 @@ def _copy_repo_to_sandbox(
         cur_path = Path(cur_dir).resolve()
         ignored: set[str] = set()
         for n in names:
-            if n.startswith(".mrc") or n == ".sandbox":
+            if n.startswith(".mrc"):
+                ignored.add(n)
+                continue
+            if n == ".sandbox":
+                target_p = (cur_path / n).resolve()
+                if sandbox_resolved is None or target_p != sandbox_resolved:
+                    rel = target_p.relative_to(src_resolved).as_posix()
+                    skipped_paths.append(f"{rel} (.sandbox dir skipped)")
                 ignored.add(n)
                 continue
             if sandbox_resolved is not None and (cur_path / n).resolve() == sandbox_resolved:
                 ignored.add(n)
                 continue
             if n in IGNORE_DIRS:
-                # When no_share=True, copy node_modules instead of skipping+linking it.
+                # When no_share=True (default), copy root node_modules instead of linking it.
                 if no_share and cur_path == src_resolved and n == "node_modules":
                     continue
+                if n == "node_modules" and cur_path != src_resolved:
+                    rel = (cur_path / n).relative_to(src_resolved).as_posix()
+                    skipped_paths.append(f"{rel} (nested node_modules skipped)")
                 ignored.add(n)
                 continue
             if not copy_dotenv and _is_dotenv_file(n) and (cur_path / n).is_file():
@@ -564,6 +618,13 @@ def _resolve_test_command(
     rel_tests = [p.resolve().relative_to(layout.root).as_posix() for p in test_files] if test_files else []
     ts_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
+    # Detect mixed-language explicit targets/tests without --cmd
+    explicit_files = (test_files or []) + (target_files or [])
+    has_explicit_ts = any(p.suffix in ts_exts for p in explicit_files)
+    has_explicit_py = any(p.suffix == ".py" for p in explicit_files)
+    if target_files and has_explicit_ts and has_explicit_py:
+        raise RuntimeError("混合语言 --target（同时含 Python 与 TS/JS）无法自动探测单一测试命令，请拆分执行或通过 --cmd 指定。")
+
     prefer_ts = False
     if test_files and all(p.suffix in ts_exts for p in test_files):
         prefer_ts = True
@@ -585,7 +646,8 @@ def _resolve_test_command(
         return None
 
     if prefer_ts:
-        return _ts_cmd() or _py_cmd()
+        # Never silently fall back to pytest when target/tests are TS/JS!
+        return _ts_cmd()
     return _py_cmd() or _ts_cmd()
 
 
@@ -727,9 +789,10 @@ def _split_inline_comment(line: str) -> tuple[str, str]:
 
 def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
     raw, _ = _decode_source_bytes(src_path.read_bytes())
-    clean = strip_ts_comments(raw)
+    raw_lf = raw.replace("\r\n", "\n").replace("\r", "\n")
+    clean = strip_ts_comments(raw_lf)
     str_spans = compute_ts_string_spans(clean)
-    orig_lines = raw.splitlines()
+    orig_lines = raw_lf.splitlines()
     clean_lines = clean.splitlines()
 
     # Precompute line start offsets in `clean` to map line-local positions to file offsets

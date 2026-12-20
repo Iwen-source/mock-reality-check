@@ -51,7 +51,8 @@ def test_p0_05_collection_error_marked_as_error_and_output_retained(tmp_path: Pa
     )
     out_dir = tmp_path / "out_err"
     code = main(["mutate", str(repo), "--out", str(out_dir)])
-    assert code == 0
+    # Item #3: all-ERROR / inconclusive mutation run must NOT exit 0 (pass); exits 1 with explicit warning
+    assert code == 1
 
     data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     mutants = data["mutants"]
@@ -59,9 +60,13 @@ def test_p0_05_collection_error_marked_as_error_and_output_retained(tmp_path: Pa
     assert mutants[0]["status"] == "ERROR"
     assert mutants[0]["exit_code"] != 0
     assert "broken module load" in mutants[0]["output_tail"]
+    assert "[POSSIBLE]" in mutants[0]["classification_note"]
     assert data["metrics"]["error_mutants"] == 1
     assert data["metrics"]["killed_mutants"] == 0
     assert data["metrics"]["mutation_score"] == 0.0
+    assert data["mutation_meta"]["inconclusive_mutation"] is True
+    md = (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "本次变异无有效结论" in md
 
 
 def test_p0_07_max_mutants_zero_or_negative_fails_with_exit_3(tmp_path: Path) -> None:
