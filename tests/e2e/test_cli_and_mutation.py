@@ -1,4 +1,4 @@
-"""End-to-end tests covering Python & TypeScript static scan, git --diff mode, explain, and sandbox micro-mutation."""
+"""End-to-end tests covering Python & TypeScript static scan, git --diff mode, explain, and working-copy micro-mutation."""
 
 from __future__ import annotations
 
@@ -26,15 +26,26 @@ def test_py_bad_repo_passes_pytest_yet_mrc_catches_all_seven_rules(tmp_path: Pat
     )
     assert proc.returncode == 0, f"Expected bad_repo tests to pass pytest green, got:\n{proc.stdout}\n{proc.stderr}"
 
-    # 2. Run full `mrc verify` (static AST + isolated sandbox micro-mutation)
+    # 2. Run full `mrc verify` (static AST + working-copy micro-mutation)
     out_dir = tmp_path / "bad_report"
     rc = main(["verify", str(bad_repo), "--out", str(out_dir)])
     assert rc == 2  # Blocked on HIGH findings
 
     report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     found_rules = {f["rule_id"] for f in report_data["findings"]}
-    assert {"MRC001", "MRC002", "MRC003", "MRC004", "MRC005", "MRC006", "MRC007"}.issubset(found_rules)
+    # Exact rule set assertion (not issubset) + exact per-rule count check so extra false positives fail the test
+    assert found_rules == {"MRC001", "MRC002", "MRC003", "MRC004", "MRC005", "MRC006", "MRC007"}
+    rule_counts: dict[str, int] = {}
+    for f in report_data["findings"]:
+        rule_counts[f["rule_id"]] = rule_counts.get(f["rule_id"], 0) + 1
+    assert rule_counts["MRC001"] == 1
+    assert rule_counts["MRC003"] == 1
+    assert rule_counts["MRC005"] == 1
+    assert rule_counts["MRC006"] == 1
     assert report_data["metrics"]["survived_mutants"] >= 1
+    assert report_data["metrics"]["checked_mocks"] == (
+        report_data["metrics"]["resolved_mocks"] + report_data["metrics"]["unresolved_mocks"]
+    )
     # Sandbox directory must be cleaned up automatically
     assert not (out_dir.parent / ".sandbox").exists()
 
@@ -64,7 +75,10 @@ def test_ts_bad_repo_static_scan_catches_vitest_mock_drift(tmp_path: Path):
 
     report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     found_rules = {f["rule_id"] for f in report_data["findings"]}
-    assert {"MRC001", "MRC002", "MRC003", "MRC006"}.issubset(found_rules)
+    assert found_rules == {"MRC001", "MRC002", "MRC003", "MRC006"}
+    assert report_data["metrics"]["checked_mocks"] == (
+        report_data["metrics"]["resolved_mocks"] + report_data["metrics"]["unresolved_mocks"]
+    )
 
 
 def test_ts_clean_repo_passes_verify_with_node_test_runner(tmp_path: Path):

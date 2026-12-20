@@ -175,14 +175,32 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         unknown_counts["unresolved_targets"] = py_res.unresolved_targets
         unknown_counts["skipped_conftest_files"] = max(0, len(layout.py_conftests) - py_res.audited_conftest_files)
         unknown_counts["ts_unresolved_mocks"] = ts_res.ts_unresolved_mocks
+        if py_idx.ambiguous_schemas or ts_idx.ambiguous_schemas:
+            unknown_counts["ambiguous_schemas"] = len(py_idx.ambiguous_schemas) + len(ts_idx.ambiguous_schemas)
+        if py_idx.unresolved_base_schemas:
+            unknown_counts["unresolved_base_schemas"] = py_idx.unresolved_base_schemas
+        if py_idx.star_import_files:
+            unknown_counts["star_import_files"] = len(py_idx.star_import_files)
+        if py_res.conftest_dynamic_mocks:
+            unknown_counts["conftest_dynamic_mocks"] = py_res.conftest_dynamic_mocks
+        if ts_res.undeclared_alias_mocks:
+            unknown_counts["undeclared_alias_mocks"] = ts_res.undeclared_alias_mocks
+        if ts_res.rejected_value_mocks:
+            unknown_counts["rejected_value_mocks"] = ts_res.rejected_value_mocks
+        for k, v in ts_idx.unsupported_constructs.items():
+            if v > 0:
+                unknown_counts[k] = v
         if parse_failed:
             blindspots.append(
                 f"以下 {len(parse_failed)} 个 Python 文件因语法错误未能解析（不在审计覆盖内）：`{', '.join(parse_failed[:10])}`"
             )
         if py_res.audited_conftest_files > 0:
             blindspots.append(
-                f"已将 {py_res.audited_conftest_files} 个 `conftest.py` 纳入 Mock 配置审计（仅检查 Mock 目标/契约/约束，跳过断言空壳规则）。"
+                f"已将 {py_res.audited_conftest_files} 个 `conftest.py` 纳入 Mock 配置审计（含类内 fixture；仅检查 Mock 目标/契约/约束，跳过断言空壳规则）。"
             )
+        if py_idx.ambiguous_schemas or ts_idx.ambiguous_schemas:
+            amb = sorted(set(py_idx.ambiguous_schemas + ts_idx.ambiguous_schemas))
+            blindspots.append(f"存在同名 Schema 冲突（短名解析已跳过，需全限定名引用）：`{', '.join(amb[:10])}`")
         findings.extend(py_res.findings)
         findings.extend(ts_res.findings)
         blindspots.extend(_detect_blindspots(layout))

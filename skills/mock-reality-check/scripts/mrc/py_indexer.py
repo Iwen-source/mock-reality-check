@@ -40,6 +40,9 @@ class PyRepoIndex:
     module_symbols: dict[str, dict[str, str]] = field(default_factory=dict)  # mod -> {symbol_name -> target_qname}
     known_modules: set[str] = field(default_factory=set)
     parse_failed_files: list[str] = field(default_factory=list)
+    ambiguous_schemas: list[str] = field(default_factory=list)
+    star_import_files: list[str] = field(default_factory=list)
+    unresolved_base_schemas: int = 0
 
 
 def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
@@ -82,6 +85,8 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                 from_mod = _resolve_relative_import(primary_mod, node.module, node.level, rel.endswith("__init__.py"))
                 for alias in node.names:
                     if alias.name == "*":
+                        if rel not in idx.star_import_files:
+                            idx.star_import_files.append(rel)
                         continue
                     as_name = alias.asname or alias.name
                     raw_imports.append((mod_names, as_name, from_mod, alias.name))
@@ -182,11 +187,26 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
         if not changed_any:
             break
 
-    # Register unambiguous short schema names only
+    # Register unambiguous short schema names only; record ambiguous collisions
     for sname, owners in short_schema_owners.items():
         if len(owners) == 1:
             only_qname = next(iter(owners))
             idx.schemas.setdefault(sname, idx.schemas[only_qname])
+        else:
+            idx.ambiguous_schemas.append(sname)
+
+    # Count unresolved non-builtin base classes on indexed schemas
+    builtin_bases = SCHEMA_BASES | {"object", "Generic", "Protocol", "ABC", "Exception"}
+    for cls_qname, (mod_names, base_exprs) in raw_class_bases.items():
+        if cls_qname not in idx.schemas:
+            continue
+        primary_mod = mod_names[-1]
+        for bexpr in base_exprs:
+            short_b = bexpr.split(".")[-1]
+            if short_b in builtin_bases:
+                continue
+            if _resolve_base_schema(bexpr, primary_mod, idx) is None:
+                idx.unresolved_base_schemas += 1
 
     return idx
 

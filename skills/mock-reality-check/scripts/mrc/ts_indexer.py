@@ -87,9 +87,12 @@ def in_ts_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
 class TsRepoIndex:
     schemas: dict[str, SchemaSpec] = field(default_factory=dict)
     functions: dict[str, FuncSpec] = field(default_factory=dict)  # "rel_mod::fn_name" -> FuncSpec
+    classes: dict[str, set[str]] = field(default_factory=dict)  # "rel_mod::ClassName" -> {method_names}
     module_exports: dict[str, set[str]] = field(default_factory=dict)  # "lib/user" -> {"fetchUser", ...}
     known_modules: set[str] = field(default_factory=set)
     has_default_export: set[str] = field(default_factory=set)
+    ambiguous_schemas: list[str] = field(default_factory=list)
+    unsupported_constructs: dict[str, int] = field(default_factory=dict)
 
 
 def strip_ts_comments(src: str) -> str:
@@ -149,6 +152,7 @@ def ts_module_key(root: Path, path: Path) -> str:
 def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
     idx = TsRepoIndex()
     raw_interface_bases: dict[str, tuple[str, list[str]]] = {}  # qname -> (mkey, [base_names])
+    short_schema_owners: dict[str, set[str]] = {}
 
     for path in ts_files:
         rel_file = path.resolve().relative_to(root.resolve()).as_posix()
@@ -159,6 +163,12 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
         raw = path.read_text(encoding="utf-8", errors="replace")
         clean = strip_ts_comments(raw)
         str_spans = compute_ts_string_spans(clean)
+
+        # Count unsupported JS/TS constructs (CommonJS exports, re-export-from) for blindspot reporting
+        if any(not in_ts_spans(m.start(), str_spans) for m in re.finditer(r"\b(?:module\.exports|exports\.[A-Za-z_$][\w$]*)\s*=", clean)):
+            idx.unsupported_constructs["commonjs_exports_files"] = idx.unsupported_constructs.get("commonjs_exports_files", 0) + 1
+        if any(not in_ts_spans(m.start(), str_spans) for m in re.finditer(r"\bexport\s*\{[^}]+\}\s*from\s*['\"]", clean)):
+            idx.unsupported_constructs["reexport_from_files"] = idx.unsupported_constructs.get("reexport_from_files", 0) + 1
 
         if any(not in_ts_spans(m.start(), str_spans) for m in re.finditer(r"\bexport\s+default\b", clean)):
             idx.has_default_export.add(mkey)
@@ -197,7 +207,7 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
                     access_mode="dict",
                 )
                 idx.schemas[qname] = spec
-                idx.schemas.setdefault(sname, spec)
+                short_schema_owners.setdefault(sname, set()).add(qname)
                 idx.module_exports[mkey].add(sname)
                 if bases:
                     raw_interface_bases[qname] = (mkey, bases)
@@ -224,7 +234,7 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
                     access_mode="dict",
                 )
                 idx.schemas[qname] = spec
-                idx.schemas.setdefault(sname, spec)
+                short_schema_owners.setdefault(sname, set()).add(qname)
                 idx.module_exports[mkey].add(sname)
 
         # 2. Extract standard functions (balanced multi-line params & return types)
@@ -260,12 +270,26 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
             line = clean.count("\n", 0, match.start()) + 1
             _register_ts_func(idx, mkey, rel_file, fname, raw_params, raw_ret, line, is_exported)
 
+        # 3a. Single-param unparenthesized arrow: `export const fn = x => ...`
+        for match in re.finditer(
+            r"\b(export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][\w$]*)\s*=>",
+            clean,
+        ):
+            if in_ts_spans(match.start(), str_spans):
+                continue
+            is_exported = bool(match.group(1))
+            fname = match.group(2)
+            pname = match.group(3)
+            line = clean.count("\n", 0, match.start()) + 1
+            _register_ts_func(idx, mkey, rel_file, fname, pname, "", line, is_exported)
+
         # 3b. Extract class methods (`export class Foo { bar(x: number): Ret { ... } }`)
         for match in CLASS_HEAD_RE.finditer(clean):
             if in_ts_spans(match.start(), str_spans):
                 continue
             is_exported = bool(match.group(1))
             cls_name = match.group(2)
+            idx.classes.setdefault(f"{mkey}::{cls_name}", set())
             if is_exported:
                 idx.module_exports[mkey].add(cls_name)
             brace_open = match.end() - 1
@@ -293,7 +317,15 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
             # Wildcard re-export module: mark exports open by clearing strict emptiness
             idx.module_exports[mkey].add("*")
 
-    # Pass 2: Merge inherited `interface extends` fields
+    # Register unambiguous short schema names only (avoid cross-file short-name collisions!)
+    for sname, owners in short_schema_owners.items():
+        if len(owners) == 1:
+            only_qname = next(iter(owners))
+            idx.schemas[sname] = idx.schemas[only_qname]
+        else:
+            idx.ambiguous_schemas.append(sname)
+
+    # Pass 2: Merge inherited `interface extends` fields (prefer same-module base, then unambiguous short name)
     for _ in range(3):
         changed_any = False
         for qname, (mkey, bases) in raw_interface_bases.items():
@@ -363,6 +395,7 @@ def _index_ts_class_methods(
                         params = _parse_ts_params(raw_params)
                         ret_schema, is_coll = _parse_ts_return_type(raw_ret)
                         qname = f"{mkey}::{cls_name}.{mname}"
+                        idx.classes.setdefault(f"{mkey}::{cls_name}", set()).add(mname)
                         idx.functions[qname] = FuncSpec(
                             name=f"{cls_name}.{mname}",
                             qualified_name=qname,

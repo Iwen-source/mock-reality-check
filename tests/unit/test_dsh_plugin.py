@@ -62,6 +62,11 @@ def test_skill_md_locator_forbids_dot_fallback():
     text = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
     assert not re.search(r'(?m)^\s*"\."(?:;\s*do|,)?\s*$', text)
     assert "只允许执行来自下方受信任技能安装根的扫描器" in text
+    # P2-02 ordering guard: all $HOME/... installed roots must appear before any ./... relative fallback
+    home_positions = [m.start() for m in re.finditer(r'"\$HOME/[^"]+"', text)]
+    rel_positions = [m.start() for m in re.finditer(r'"\./[^"]+"', text)]
+    assert home_positions and rel_positions
+    assert max(home_positions) < min(rel_positions)
 
 
 def test_dsh_node_adapter_registers_skill_cleanly():

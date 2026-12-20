@@ -121,7 +121,9 @@ class AuditSummary:
 
     @property
     def total_unknowns(self) -> int:
-        return sum(v for v in self.unknown_counts.values() if isinstance(v, int) and v > 0)
+        # Exclude sub-counters that are already included in a parent counter (avoid double counting)
+        sub_keys = {"undeclared_alias_mocks"}
+        return sum(v for k, v in self.unknown_counts.items() if k not in sub_keys and isinstance(v, int) and v > 0)
 
     @property
     def mutation_counts(self) -> dict[str, int]:

@@ -105,7 +105,8 @@ def test_p1_10_out_inside_repo_does_not_recurse_and_gbk_source_restored(tmp_path
     (repo / "tests").mkdir()
     (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
     gbk_src = "# -*- coding: gbk -*-\n# 中文注释\ndef add(a, b):\n    return a + b\n"
-    (repo / "app" / "calc.py").write_bytes(gbk_src.encode("gbk"))
+    gbk_bytes = gbk_src.encode("gbk")
+    (repo / "app" / "calc.py").write_bytes(gbk_bytes)
     (repo / "tests" / "test_calc.py").write_text(
         "from app.calc import add\ndef test_add():\n    assert add(2, 3) == 5\n",
         encoding="utf-8",
@@ -115,6 +116,8 @@ def test_p1_10_out_inside_repo_does_not_recurse_and_gbk_source_restored(tmp_path
     code = main(["mutate", str(repo), "--out", str(out_inside)])
     assert code == 0
     assert not (repo / ".sandbox").exists()
+    # Original GBK source file bytes must be preserved identically
+    assert (repo / "app" / "calc.py").read_bytes() == gbk_bytes
 
 
 def test_p1_11_ts_mutator_skips_strings_comments_and_generics(tmp_path: Path) -> None:

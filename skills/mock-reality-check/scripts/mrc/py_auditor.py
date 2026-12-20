@@ -68,6 +68,7 @@ class PyAuditResult:
     parse_failed_files: list[str] = field(default_factory=list)
     unknown_payloads: int = 0
     unresolved_targets: int = 0
+    conftest_dynamic_mocks: int = 0
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -216,6 +217,28 @@ def audit_python_tests(
                     add_finding,
                     check_assertions=False,
                 )
+            elif isinstance(fn_node, ast.ClassDef):
+                for item in fn_node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _audit_single_test(
+                            item,
+                            f"conftest:{fn_node.name}.{item.name}",
+                            rel,
+                            imports,
+                            local_defs,
+                            file_fixtures,
+                            set(),
+                            index,
+                            result,
+                            add_finding,
+                            check_assertions=False,
+                        )
+        # Detect module-level `patch(...).start()` in conftest as dynamic blindspot
+        for top_node in tree.body:
+            if not isinstance(top_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for sub in ast.walk(top_node):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "start":
+                        result.conftest_dynamic_mocks += 1
 
     return result
 
@@ -852,6 +875,10 @@ def _emit_payload_issues(
     if payload.kind == "unknown":
         result.unknown_payloads += 1
         return
+    # Count nested unknown values inside dict/attr_bag payloads so they are not silently swallowed
+    nested_unk = _count_nested_unknowns(payload)
+    if nested_unk:
+        result.unknown_payloads += nested_unk
     issues = check_payload_against_func(fspec, payload, index.schemas)
     for certainty, msg in issues:
         add_finding(
@@ -866,6 +893,21 @@ def _emit_payload_issues(
             target_ref=f"{fspec.file}:{fspec.line}",
             fix_hint=f"对照 `{fspec.file}:{fspec.line}` 的真实返回模型构造完整合法载荷，或改用契约工厂函数生成测试数据。",
         )
+
+
+def _count_nested_unknowns(payload: PayloadValue) -> int:
+    cnt = 0
+    for val in payload.dict_entries.values():
+        if val.kind == "unknown":
+            cnt += 1
+        else:
+            cnt += _count_nested_unknowns(val)
+    for item in payload.list_items:
+        if item.kind == "unknown":
+            cnt += 1
+        else:
+            cnt += _count_nested_unknowns(item)
+    return cnt
 
 
 def _looks_like_exception(expr: ast.expr) -> bool:

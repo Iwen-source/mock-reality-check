@@ -24,10 +24,10 @@ IMPORT_DEFAULT_RE = re.compile(r"\bimport\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^
 VI_MOCK_RE = re.compile(r"\b(?:vi|jest)\.mock\s*\(\s*['\"]([^'\"]+)['\"]")
 SPY_ON_RE = re.compile(r"\b(?:vi|jest)\.spyOn\s*\(\s*([A-Za-z_$][\w$.]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)")
 MOCK_VALUE_CALL_RE = re.compile(
-    r"\b([A-Za-z_$][\w$.]*)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\("
+    r"\b([A-Za-z_$][\w$.]*)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce|mockRejectedValue|mockRejectedValueOnce)\s*\("
 )
 MOCK_CHAIN_RE = re.compile(
-    r"^\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\("
+    r"^\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce|mockRejectedValue|mockRejectedValueOnce)\s*\("
 )
 BEFORE_EACH_RE = re.compile(r"\b(?:beforeEach|beforeAll)\s*\(")
 CALL_MATCHERS = frozenset({
@@ -54,6 +54,8 @@ class TsAuditResult:
     checked_tests: int = 0
     unknown_payloads: int = 0
     ts_unresolved_mocks: int = 0
+    undeclared_alias_mocks: int = 0
+    rejected_value_mocks: int = 0
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -213,11 +215,15 @@ def audit_ts_tests(
                 continue
             imp_path = m.group(1)
             line = clean.count("\n", 0, m.start()) + 1
-            if not _is_internal_ts_specifier(imp_path, ts_aliases):
-                continue
             result.checked_mocks += 1
+            if not _is_internal_ts_specifier(imp_path, ts_aliases):
+                if imp_path.startswith("@/"):
+                    result.undeclared_alias_mocks += 1
+                result.ts_unresolved_mocks += 1
+                continue
             mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
             if mkey is None:
+                result.ts_unresolved_mocks += 1
                 add_finding(
                     "MRC001",
                     "HIGH",
@@ -377,6 +383,10 @@ def _check_ts_mock_payload(
     add_finding,
 ) -> None:
     expr_str = raw_arg.strip()
+    if method_kind.startswith("mockRejectedValue"):
+        # Rejected value represents a thrown/rejected error, not the return-type schema; count in blindspots.
+        result.rejected_value_mocks += 1
+        return
     if method_kind.startswith("mockImplementation"):
         extracted = _extract_impl_return_expr(expr_str)
         if extracted is None:
@@ -430,6 +440,7 @@ def _scan_ts_block_mocks(
             mkey = ns_map[obj_name]
             real_exports = index.module_exports.get(mkey, set())
             if real_exports and "*" not in real_exports and method_name not in real_exports:
+                result.ts_unresolved_mocks += 1
                 add_finding(
                     "MRC001",
                     "HIGH",
@@ -447,7 +458,22 @@ def _scan_ts_block_mocks(
             cls_alias = obj_name[: -len(".prototype")]
             if cls_alias in sym_map:
                 mkey, orig_cls = sym_map[cls_alias]
-                fspec = index.functions.get(f"{mkey}::{orig_cls}.{method_name}")
+                cls_qname = f"{mkey}::{orig_cls}"
+                fspec = index.functions.get(f"{cls_qname}.{method_name}")
+                if fspec is None and cls_qname in index.classes and method_name not in index.classes[cls_qname]:
+                    result.ts_unresolved_mocks += 1
+                    add_finding(
+                        "MRC001",
+                        "HIGH",
+                        "DEFINITE",
+                        rel,
+                        sline,
+                        test_name,
+                        f"幽灵原型 Spy 目标：`{obj_name}.{method_name}` 不存在",
+                        f"类 `{orig_cls}`（模块 `{mkey}`）中未定义方法 `{method_name}`。",
+                        fix_hint="核对类原型上的真实方法名。",
+                    )
+                    continue
 
         if fspec:
             result.resolved_mocks += 1
@@ -505,9 +531,9 @@ def _scan_ts_block_mocks(
         else:
             result.ts_unresolved_mocks += 1
 
-    # `vi.mocked(fn).mockResolvedValue(...)` / `mockImplementation(...)`
+    # `vi.mocked(fn).mockResolvedValue(...)` / `mockImplementation(...)` / `mockRejectedValue(...)`
     for m_vm in re.finditer(
-        r"\b(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\(",
+        r"\b(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce|mockRejectedValue|mockRejectedValueOnce)\s*\(",
         tbody,
     ):
         if _in_spans(m_vm.start(), tbody_str_spans):

@@ -90,10 +90,28 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "indexed_schemas": summary.indexed_schemas,
             "checked_mocks": summary.checked_mocks,
             "resolved_mocks": summary.resolved_mocks,
-            "checked_mocks_definition": "attempted mock/patch/spy/mockValue sites across Python and TS; resolved_mocks counts sites whose target contract was resolved",
+            "unresolved_mocks": summary.checked_mocks - summary.resolved_mocks,
+            "checked_mocks_definition": "attempted mock/patch/spy/mockValue sites across Python and TS; invariant: checked_mocks == resolved_mocks + unresolved_mocks",
             "checked_tests": summary.checked_tests,
             "total_unknowns": summary.total_unknowns,
             "unknown_counts": summary.unknown_counts,
+            "unknown_counts_by_level": {
+                "file_level": {
+                    k: summary.unknown_counts[k]
+                    for k in ("parse_failed_files", "skipped_conftest_files", "star_import_files", "commonjs_exports_files", "reexport_from_files")
+                    if summary.unknown_counts.get(k, 0) > 0
+                },
+                "mock_level": {
+                    k: summary.unknown_counts[k]
+                    for k in ("unresolved_targets", "ts_unresolved_mocks", "undeclared_alias_mocks", "rejected_value_mocks", "conftest_dynamic_mocks")
+                    if summary.unknown_counts.get(k, 0) > 0
+                },
+                "payload_and_schema_level": {
+                    k: summary.unknown_counts[k]
+                    for k in ("unknown_payloads", "ambiguous_schemas", "unresolved_base_schemas")
+                    if summary.unknown_counts.get(k, 0) > 0
+                },
+            },
             "total_findings": len(summary.findings),
             "high_findings": sum(1 for f in summary.findings if f.severity == "HIGH"),
             "med_findings": sum(1 for f in summary.findings if f.severity == "MED"),
@@ -229,11 +247,19 @@ def render_markdown(summary: AuditSummary) -> str:
         lines.extend(["## 4. 静态盲区与未解析统计", ""])
         if summary.total_unknowns > 0:
             unk_labels = {
-                "parse_failed_files": "语法错误跳过的文件数",
-                "unknown_payloads": "动态/未知 Mock 返回载荷数",
-                "unresolved_targets": "Python 未解析目标的 Patch 数（含外部模块或未索引符号）",
-                "skipped_conftest_files": "跳过未审的 conftest.py 文件数",
-                "ts_unresolved_mocks": "TS/JS 未解析目标的 Mock/Spy 数",
+                "parse_failed_files": "[文件级] 语法错误跳过的文件数",
+                "skipped_conftest_files": "[文件级] 跳过未审的 conftest.py 文件数",
+                "star_import_files": "[文件级] 含 `from ... import *` 的源文件数",
+                "commonjs_exports_files": "[文件级] 使用 CommonJS (`module.exports`/`exports.*`) 未索引的文件数",
+                "reexport_from_files": "[文件级] 使用 `export { ... } from` 重导出未链接函数体的文件数",
+                "unresolved_targets": "[Mock级] Python 未解析/外部/幽灵 Patch 数",
+                "ts_unresolved_mocks": "[Mock级] TS/JS 未解析/外部/幽灵 Mock/Spy 数",
+                "undeclared_alias_mocks": "[Mock级] 未在 tsconfig 声明的 `@/` 别名 Mock 数（已计入 TS 未解析）",
+                "rejected_value_mocks": "[Mock级] TS `mockRejectedValue` 异常载荷数（不按正常返回契约校验）",
+                "conftest_dynamic_mocks": "[Mock级] conftest 模块级 `.start()` 动态 Mock 数",
+                "unknown_payloads": "[载荷级] 动态/未知/嵌套未知 Mock 返回载荷数",
+                "ambiguous_schemas": "[Schema级] 同名 Schema 短名冲突数",
+                "unresolved_base_schemas": "[Schema级] 未解析的外部/动态基类数",
             }
             for key, label in unk_labels.items():
                 val = summary.unknown_counts.get(key, 0)
