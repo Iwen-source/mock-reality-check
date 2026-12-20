@@ -39,7 +39,36 @@ DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
 })
 
 MAX_SINGLE_COPY_BYTES = 50 * 1024 * 1024  # 50 MB per-file copy cap
+MAX_OUTPUT_TAIL_CHARS = 2048
 SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
+
+_INFRA_ERROR_RE = re.compile(
+    r"(?:ERROR collecting|Interrupted: \d+ errors? during collection|"
+    r"SyntaxError:|IndentationError:|ImportError:|ModuleNotFoundError:|"
+    r"Cannot find module|Transform failed|Failed to load url|"
+    r"\bTS\d{4}:)",
+    re.IGNORECASE,
+)
+
+
+def _tail_output(stdout: str, stderr: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -> str:
+    combined = "\n".join(part for part in (stdout.strip(), stderr.strip()) if part).strip()
+    if len(combined) <= limit:
+        return combined
+    prefix = "...[truncated]...\n"
+    return prefix + combined[-(limit - len(prefix)) :]
+
+
+def _classify_mutant_failure(returncode: int, output: str, cmd: list[str]) -> tuple[str, str]:
+    """Heuristically separate test assertion failures (KILLED) from collection/compile/infra errors (ERROR)."""
+    is_pytest = any("pytest" in part.lower() for part in cmd)
+    if is_pytest and returncode in (2, 3, 4, 5):
+        return "ERROR", f"heuristic: pytest exit={returncode} indicates collection/usage/internal error"
+    if _INFRA_ERROR_RE.search(output):
+        return "ERROR", "heuristic: output matches syntax/import/collection/compile error pattern"
+    if not is_pytest:
+        return "KILLED", "heuristic: non-zero exit from non-pytest runner; verify output_tail"
+    return "KILLED", ""
 
 
 @dataclass(frozen=True)
@@ -155,6 +184,9 @@ def run_micro_mutations(
             _purge_pyc_for(sfile)
 
             mt0 = time.perf_counter()
+            exit_code: int | None = None
+            output_tail = ""
+            classification_note = ""
             try:
                 mproc = subprocess.run(
                     cmd,
@@ -167,10 +199,19 @@ def run_micro_mutations(
                     timeout=per_timeout,
                 )
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
-                status = "SURVIVED" if mproc.returncode == 0 else "KILLED"
-            except subprocess.TimeoutExpired:
+                exit_code = mproc.returncode
+                output_tail = _tail_output(mproc.stdout or "", mproc.stderr or "")
+                if mproc.returncode == 0:
+                    status = "SURVIVED"
+                else:
+                    status, classification_note = _classify_mutant_failure(mproc.returncode, output_tail, cmd)
+            except subprocess.TimeoutExpired as exc:
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
                 status = "TIMEOUT"
+                out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+                output_tail = _tail_output(out_s, err_s)
+                classification_note = f"timed out after {per_timeout:.1f}s (not counted as KILLED)"
             finally:
                 sfile.write_text(orig_text, encoding="utf-8")
                 _purge_pyc_for(sfile)
@@ -184,6 +225,9 @@ def run_micro_mutations(
                 mutated_line=cand.mutated_line.strip(),
                 status=status,
                 duration_ms=dur_ms,
+                exit_code=exit_code,
+                output_tail=output_tail,
+                classification_note=classification_note,
             )
             outcomes.append(outcome)
 
@@ -358,7 +402,7 @@ def _resolve_test_command(
     rel_tests = [p.resolve().relative_to(layout.root).as_posix() for p in test_files] if test_files else []
 
     if layout.py_tests or (test_files and any(p.suffix == ".py" for p in test_files)):
-        return [sys.executable, "-m", "pytest", "-q", "--tb=no", *rel_tests]
+        return [sys.executable, "-m", "pytest", "-q", "--tb=line", *rel_tests]
 
     pkg_json = layout.root / "package.json"
     if pkg_json.exists():

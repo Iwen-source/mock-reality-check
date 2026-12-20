@@ -92,8 +92,11 @@ class MutantOutcome:
     line: int
     original_line: str
     mutated_line: str
-    status: str  # "KILLED" | "SURVIVED" | "TIMEOUT" | "ERROR"
+    status: str  # "KILLED" | "SURVIVED" | "TIMEOUT" | "ERROR" | "SKIPPED"
     duration_ms: int
+    exit_code: int | None = None
+    output_tail: str = ""
+    classification_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -114,9 +117,16 @@ class AuditSummary:
     mutation_meta: dict[str, Any] = field(default_factory=dict)
 
     @property
+    def mutation_counts(self) -> dict[str, int]:
+        counts = {"KILLED": 0, "SURVIVED": 0, "TIMEOUT": 0, "ERROR": 0, "SKIPPED": 0}
+        for m in self.mutants:
+            counts[m.status] = counts.get(m.status, 0) + 1
+        return counts
+
+    @property
     def mutation_score(self) -> float | None:
-        valid = [m for m in self.mutants if m.status in ("KILLED", "SURVIVED", "TIMEOUT")]
-        if not valid:
+        executed = [m for m in self.mutants if m.status in ("KILLED", "SURVIVED", "TIMEOUT", "ERROR")]
+        if not executed:
             return None
-        killed = sum(1 for m in valid if m.status in ("KILLED", "TIMEOUT"))
-        return round(killed / len(valid), 4)
+        killed = sum(1 for m in executed if m.status == "KILLED")
+        return round(killed / len(executed), 4)

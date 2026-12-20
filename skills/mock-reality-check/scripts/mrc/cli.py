@@ -130,6 +130,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     mutants = []
     mutation_meta: dict[str, object] = {}
     if args.command in ("mutate", "verify"):
+        max_mutants = getattr(args, "max_mutants", 20)
+        if max_mutants < 1:
+            raise RuntimeError(f"--max-mutants 必须为 >= 1 的正整数，当前值为：{max_mutants}")
         target_paths = [_resolve_rel_file(repo_root, t) for t in args.target] if getattr(args, "target", None) else None
         test_paths = [_resolve_rel_file(repo_root, t) for t in args.tests] if getattr(args, "tests", None) else None
         sandbox_dir = out_dir.parent / ".sandbox"
@@ -140,12 +143,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             test_files=test_paths,
             changed_lines=changed,
             custom_cmd=getattr(args, "cmd", None),
-            max_mutants=getattr(args, "max_mutants", 20),
+            max_mutants=max_mutants,
             start_seq=len(findings) + 1,
             extra_env_names=getattr(args, "env", None),
             no_share=bool(getattr(args, "no_share", False)),
             copy_dotenv=bool(getattr(args, "copy_dotenv", False)),
         )
+        if not mutants:
+            mutation_meta["zero_candidates"] = True
         findings.extend(mut_findings)
 
     # Renumber sequentially
@@ -172,7 +177,11 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     else:
         _print_concise_summary(summary, md_path)
 
-    return _compute_exit_code(findings, args.fail_on)
+    return _compute_exit_code(
+        findings,
+        args.fail_on,
+        zero_candidates=bool(mutation_meta.get("zero_candidates")),
+    )
 
 
 def _resolve_rel_file(root: Path, raw_path: str) -> Path:
@@ -203,19 +212,28 @@ def _print_concise_summary(summary: AuditSummary, md_path: Path) -> None:
     med = sum(1 for f in summary.findings if f.severity == "MED")
     mut_part = ""
     if summary.mutants:
-        killed = sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT"))
-        mut_part = f" | Mutants Killed: {killed}/{len(summary.mutants)} ({(summary.mutation_score or 0.0) * 100:.1f}%)"
+        counts = summary.mutation_counts
+        executed = counts["KILLED"] + counts["SURVIVED"] + counts["TIMEOUT"] + counts["ERROR"]
+        mut_part = (
+            f" | Mutants Killed: {counts['KILLED']}/{executed} "
+            f"({(summary.mutation_score or 0.0) * 100:.1f}%, "
+            f"SURVIVED={counts['SURVIVED']}, TIMEOUT={counts['TIMEOUT']}, ERROR={counts['ERROR']})"
+        )
+    elif summary.mutation_meta.get("zero_candidates"):
+        mut_part = " | Mutants: 0 (UNVERIFIED: zero candidates)"
     print(
         f"[mrc] Tests={summary.checked_tests} Mocks={summary.checked_mocks} "
         f"Findings={len(summary.findings)} (HIGH={high}, MED={med}){mut_part} -> {md_path.as_posix()}"
     )
 
 
-def _compute_exit_code(findings: list[Finding], fail_on: str) -> int:
+def _compute_exit_code(findings: list[Finding], fail_on: str, zero_candidates: bool = False) -> int:
     threshold = SEVERITY_RANK[fail_on]
     if any(SEVERITY_RANK.get(f.severity, 0) >= threshold for f in findings):
         return 2
     if any(SEVERITY_RANK.get(f.severity, 0) >= SEVERITY_RANK["MED"] for f in findings):
+        return 1
+    if zero_candidates:
         return 1
     return 0
 

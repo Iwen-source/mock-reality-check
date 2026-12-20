@@ -58,6 +58,9 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
     json_path = out_dir / "report.json"
     md_path = out_dir / "report.md"
 
+    counts = summary.mutation_counts
+    executed_mutants = counts["KILLED"] + counts["SURVIVED"] + counts["TIMEOUT"] + counts["ERROR"]
+
     payload = {
         "repo": summary.repo,
         "metrics": {
@@ -71,9 +74,14 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "high_findings": sum(1 for f in summary.findings if f.severity == "HIGH"),
             "med_findings": sum(1 for f in summary.findings if f.severity == "MED"),
             "total_mutants": len(summary.mutants),
-            "killed_mutants": sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT")),
-            "survived_mutants": sum(1 for m in summary.mutants if m.status == "SURVIVED"),
+            "executed_mutants": executed_mutants,
+            "killed_mutants": counts["KILLED"],
+            "survived_mutants": counts["SURVIVED"],
+            "timeout_mutants": counts["TIMEOUT"],
+            "error_mutants": counts["ERROR"],
+            "skipped_mutants": counts["SKIPPED"],
             "mutation_score": summary.mutation_score,
+            "mutation_score_formula": "KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)",
         },
         "findings": [f.to_dict() for f in summary.findings],
         "mutants": [m.to_dict() for m in summary.mutants],
@@ -99,13 +107,21 @@ def render_markdown(summary: AuditSummary) -> str:
         f"- 检出问题总数：`{len(summary.findings)}`（HIGH: `{high_cnt}`，MED: `{med_cnt}`）",
     ]
     if summary.mutants:
-        killed = sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT"))
-        survived = sum(1 for m in summary.mutants if m.status == "SURVIVED")
+        counts = summary.mutation_counts
+        executed = counts["KILLED"] + counts["SURVIVED"] + counts["TIMEOUT"] + counts["ERROR"]
         score_pct = f"{(summary.mutation_score or 0.0) * 100:.1f}%"
-        lines.append(f"- 工作副本微变异击杀率：`{score_pct}`（击杀 `{killed}` / 存活 `{survived}` / 总计 `{len(summary.mutants)}`）")
+        extra_skip = f" / 跳过 `{counts['SKIPPED']}`" if counts["SKIPPED"] else ""
+        lines.append(
+            f"- 工作副本微变异击杀率：`{score_pct}`"
+            f"（KILLED `{counts['KILLED']}` / SURVIVED `{counts['SURVIVED']}` / "
+            f"TIMEOUT `{counts['TIMEOUT']}` / ERROR `{counts['ERROR']}`{extra_skip} / 执行分母 `{executed}`）"
+        )
+        lines.append("- 计分口径：`KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（TIMEOUT 与 ERROR 不计入击杀，SKIPPED 不计入分母）。")
+    elif summary.mutation_meta.get("zero_candidates"):
+        lines.append("- **警告**：未生成有效变异候选，本报告不构成变异验证。")
     if summary.mutation_meta:
         lines.append("")
-        lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。")
+        lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。报告可能包含测试进程的原始输出尾部（已按 2KB 截断）。")
         passed_envs = summary.mutation_meta.get("passed_env_names") or []
         if passed_envs:
             lines.append(f"- 透传环境变量名（仅名称，不含值）：`{', '.join(passed_envs)}`")
@@ -136,12 +152,24 @@ def render_markdown(summary: AuditSummary) -> str:
             lines.append("")
 
     if summary.mutants:
-        lines.extend(["## 3. 微变异执行明细", "", "| ID | 算子 | 位置 | 状态 | 原始代码 | 变异后代码 | 耗时 |", "|---|---|---|---|---|---|---|"])
+        lines.extend(["## 3. 微变异执行明细", "", "| ID | 算子 | 位置 | 状态 | 退出码 | 原始代码 | 变异后代码 | 耗时 |", "|---|---|---|---|---|---|---|---|"])
         for m in summary.mutants:
             orig_c = m.original_line.replace("|", "\\|")
             mut_c = m.mutated_line.replace("|", "\\|")
-            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{orig_c}` | `{mut_c}` | {m.duration_ms}ms |")
+            ec_str = str(m.exit_code) if m.exit_code is not None else "-"
+            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{ec_str}` | `{orig_c}` | `{mut_c}` | {m.duration_ms}ms |")
         lines.append("")
+        detail_mutants = [m for m in summary.mutants if m.status in ("SURVIVED", "ERROR", "TIMEOUT") and (m.output_tail or m.classification_note)]
+        if detail_mutants:
+            lines.extend(["### 异常/存活变异体输出尾部", ""])
+            for m in detail_mutants:
+                note_part = f"（{m.classification_note}）" if m.classification_note else ""
+                lines.append(f"#### `{m.mutant_id}` [{m.status}] `{m.file}:{m.line}`{note_part}")
+                if m.output_tail:
+                    lines.append("```text")
+                    lines.append(m.output_tail)
+                    lines.append("```")
+                lines.append("")
 
     if summary.blindspots:
         lines.extend(["## 4. 静态盲区声明", ""])
