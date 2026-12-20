@@ -22,10 +22,20 @@ IMPORT_NAMED_RE = re.compile(r"\bimport\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\
 IMPORT_NS_RE = re.compile(r"\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^'\"]+)['\"]")
 IMPORT_DEFAULT_RE = re.compile(r"\bimport\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^'\"]+)['\"]")
 VI_MOCK_RE = re.compile(r"\b(?:vi|jest)\.mock\s*\(\s*['\"]([^'\"]+)['\"]")
-SPY_ON_RE = re.compile(r"\b(?:vi|jest)\.spyOn\s*\(\s*([A-Za-z_$][\w$]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)")
+SPY_ON_RE = re.compile(r"\b(?:vi|jest)\.spyOn\s*\(\s*([A-Za-z_$][\w$.]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)")
 MOCK_VALUE_CALL_RE = re.compile(
-    r"\b([A-Za-z_$][\w$.]*)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce)\s*\("
+    r"\b([A-Za-z_$][\w$.]*)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\("
 )
+MOCK_CHAIN_RE = re.compile(
+    r"^\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\("
+)
+BEFORE_EACH_RE = re.compile(r"\b(?:beforeEach|beforeAll)\s*\(")
+CALL_MATCHERS = frozenset({
+    "toHaveBeenCalledWith",
+    "toHaveBeenCalledOnceWith",
+    "toHaveBeenLastCalledWith",
+    "toHaveBeenNthCalledWith",
+})
 MOCK_ALIAS_RE = re.compile(
     r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)|([A-Za-z_$][\w$.]*)\s+as\s+)"
 )
@@ -79,9 +89,7 @@ def load_tsconfig_path_aliases(root: Path) -> list[tuple[str, list[str]]]:
                     full_t = t_clean.strip("/")
                 resolved_targets.append(full_t)
             aliases.append((prefix, resolved_targets))
-    # Fallback defaults for `@/` if not explicitly declared
-    if not any(p == "@/" for p, _ in aliases):
-        aliases.append(("@/", ["src", ""]))
+    # Note: do NOT blindly assume `@/` is internal when undeclared in tsconfig/jsconfig (P1-05).
     return aliases
 
 
@@ -229,6 +237,31 @@ def audit_ts_tests(
                                 fix_hint="将 Mock 工厂属性名与真实模块的 `export` 符号对齐。",
                             )
 
+        # 1b. Audit `beforeEach(...)` / `beforeAll(...)` mock setup blocks (no MRC006 check)
+        before_each_spy_vars: dict[str, FuncSpec] = {}
+        for m_be in BEFORE_EACH_RE.finditer(clean):
+            if _in_spans(m_be.start(), str_spans):
+                continue
+            open_call_paren = m_be.end() - 1
+            be_body, be_offset = _extract_test_callback_body(clean, open_call_paren + 1, open_call_paren)
+            if be_body is None:
+                continue
+            be_base_line = clean.count("\n", 0, be_offset) + 1
+            local_spies = _scan_ts_block_mocks(
+                be_body,
+                be_base_line,
+                rel,
+                "<beforeEach>",
+                sym_map,
+                ns_map,
+                file_aliases,
+                obj_factories,
+                index,
+                result,
+                add_finding,
+            )
+            before_each_spy_vars.update(local_spies)
+
         # 2. Audit each `it(...)` / `test(...)` block
         for m_test in TEST_BLOCK_RE.finditer(clean):
             if _in_spans(m_test.start(), str_spans):
@@ -242,103 +275,20 @@ def audit_ts_tests(
             body_base_line = clean.count("\n", 0, body_offset) + 1
             result.checked_tests += 1
 
-            spy_vars: dict[str, FuncSpec] = dict(file_aliases)
-
-            for m_spy in SPY_ON_RE.finditer(tbody):
-                obj_name, method_name = m_spy.group(1), m_spy.group(2)
-                sline = body_base_line + tbody.count("\n", 0, m_spy.start())
-                result.checked_mocks += 1
-                if obj_name in ns_map:
-                    mkey = ns_map[obj_name]
-                    real_exports = index.module_exports.get(mkey, set())
-                    if real_exports and "*" not in real_exports and method_name not in real_exports:
-                        add_finding(
-                            "MRC001",
-                            "HIGH",
-                            "DEFINITE",
-                            rel,
-                            sline,
-                            test_name,
-                            f"幽灵 Spy 目标：`{obj_name}.{method_name}` 不存在",
-                            f"模块 `{mkey}` 中不存在导出符号 `{method_name}`。",
-                            fix_hint="检查真实模块导出的函数名。",
-                        )
-                        continue
-                    fspec = index.functions.get(f"{mkey}::{method_name}")
-                    if fspec:
-                        result.resolved_mocks += 1
-                        spy_vars[f"{obj_name}.{method_name}"] = fspec
-                        prefix_line = tbody[: m_spy.start()].splitlines()[-1] if tbody[: m_spy.start()] else ""
-                        m_assign = re.search(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$", prefix_line)
-                        if m_assign:
-                            spy_vars[m_assign.group(1)] = fspec
-                    else:
-                        result.ts_unresolved_mocks += 1
-                else:
-                    result.ts_unresolved_mocks += 1
-
-            # Direct `mockFn.mockResolvedValue(...)`
-            for m_mv in MOCK_VALUE_CALL_RE.finditer(tbody):
-                target_expr = m_mv.group(1)
-                mline = body_base_line + tbody.count("\n", 0, m_mv.start())
-                fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
-                paren_idx = m_mv.end() - 1
-                arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
-                result.checked_mocks += 1
-                if fspec and arg_str is not None:
-                    result.resolved_mocks += 1
-                    pval = parse_js_literal(arg_str.strip(), mline, obj_factories)
-                    if pval.kind == "unknown":
-                        result.unknown_payloads += 1
-                    else:
-                        for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
-                            add_finding(
-                                "MRC002",
-                                "HIGH",
-                                certainty,
-                                rel,
-                                mline,
-                                test_name,
-                                f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
-                                msg,
-                                target_ref=f"{fspec.file}:{fspec.line}",
-                                fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约补齐或修正 Mock 字段。",
-                            )
-                else:
-                    result.ts_unresolved_mocks += 1
-
-            # `vi.mocked(fn).mockResolvedValue(...)`
-            for m_vm in re.finditer(
-                r"\b(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce)\s*\(",
+            base_spies = {**file_aliases, **before_each_spy_vars}
+            spy_vars = _scan_ts_block_mocks(
                 tbody,
-            ):
-                target_expr = m_vm.group(1)
-                mline = body_base_line + tbody.count("\n", 0, m_vm.start())
-                fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
-                paren_idx = m_vm.end() - 1
-                arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
-                result.checked_mocks += 1
-                if fspec and arg_str is not None:
-                    result.resolved_mocks += 1
-                    pval = parse_js_literal(arg_str.strip(), mline, obj_factories)
-                    if pval.kind == "unknown":
-                        result.unknown_payloads += 1
-                    else:
-                        for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
-                            add_finding(
-                                "MRC002",
-                                "HIGH",
-                                certainty,
-                                rel,
-                                mline,
-                                test_name,
-                                f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
-                                msg,
-                                target_ref=f"{fspec.file}:{fspec.line}",
-                                fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约修正 Mock 字段。",
-                            )
-                else:
-                    result.ts_unresolved_mocks += 1
+                body_base_line,
+                rel,
+                test_name,
+                sym_map,
+                ns_map,
+                base_spies,
+                obj_factories,
+                index,
+                result,
+                add_finding,
+            )
 
             # Check `expect(...).toHaveBeenCalledWith(...)` using balanced parentheses
             _audit_ts_expectations_and_calls(
@@ -357,6 +307,218 @@ def audit_ts_tests(
             )
 
     return result
+
+
+def _extract_impl_return_expr(raw_arg: str) -> str | None:
+    """Extract returned expression from `mockImplementation((...) => expr)` or `{ return expr; }`."""
+    s = raw_arg.strip()
+    arrow_idx = s.find("=>")
+    if arrow_idx != -1:
+        rest = s[arrow_idx + 2 :].strip()
+        if rest.startswith("("):
+            inner, _ = extract_balanced(rest, 0, "(", ")")
+            return inner.strip() if inner is not None else None
+        if rest.startswith("{"):
+            body, _ = extract_balanced(rest, 0, "{", "}")
+            if body is None:
+                return None
+            ret_m = re.search(r"\breturn\s+", body)
+            if not ret_m:
+                return None
+            after_ret = body[ret_m.end() :].strip()
+            if after_ret.startswith("{"):
+                obj, _ = extract_balanced(after_ret, 0, "{", "}")
+                return ("{" + obj + "}") if obj is not None else None
+            return after_ret.split(";")[0].strip()
+        return rest
+    if s.startswith("function") or s.startswith("async function"):
+        b_idx = s.find("{")
+        if b_idx != -1:
+            body, _ = extract_balanced(s, b_idx, "{", "}")
+            if body:
+                ret_m = re.search(r"\breturn\s+", body)
+                if ret_m:
+                    after_ret = body[ret_m.end() :].strip()
+                    if after_ret.startswith("{"):
+                        obj, _ = extract_balanced(after_ret, 0, "{", "}")
+                        return ("{" + obj + "}") if obj is not None else None
+                    return after_ret.split(";")[0].strip()
+    return None
+
+
+def _check_ts_mock_payload(
+    fspec: FuncSpec,
+    method_kind: str,
+    raw_arg: str,
+    mline: int,
+    rel: str,
+    test_name: str,
+    obj_factories: dict[str, str],
+    index: TsRepoIndex,
+    result: TsAuditResult,
+    add_finding,
+) -> None:
+    expr_str = raw_arg.strip()
+    if method_kind.startswith("mockImplementation"):
+        extracted = _extract_impl_return_expr(expr_str)
+        if extracted is None:
+            result.unknown_payloads += 1
+            return
+        expr_str = extracted
+    pval = parse_js_literal(expr_str, mline, obj_factories)
+    if pval.kind == "unknown":
+        result.unknown_payloads += 1
+        return
+    for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
+        add_finding(
+            "MRC002",
+            "HIGH",
+            certainty,
+            rel,
+            mline,
+            test_name,
+            f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
+            msg,
+            target_ref=f"{fspec.file}:{fspec.line}",
+            fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约补齐或修正 Mock 字段。",
+        )
+
+
+def _scan_ts_block_mocks(
+    tbody: str,
+    body_base_line: int,
+    rel: str,
+    test_name: str,
+    sym_map: dict[str, tuple[str, str]],
+    ns_map: dict[str, str],
+    base_spies: dict[str, FuncSpec],
+    obj_factories: dict[str, str],
+    index: TsRepoIndex,
+    result: TsAuditResult,
+    add_finding,
+) -> dict[str, FuncSpec]:
+    spy_vars: dict[str, FuncSpec] = dict(base_spies)
+    tbody_str_spans = _compute_string_spans(tbody)
+
+    for m_spy in SPY_ON_RE.finditer(tbody):
+        if _in_spans(m_spy.start(), tbody_str_spans):
+            continue
+        obj_name, method_name = m_spy.group(1), m_spy.group(2)
+        sline = body_base_line + tbody.count("\n", 0, m_spy.start())
+        result.checked_mocks += 1
+        fspec: FuncSpec | None = None
+
+        if obj_name in ns_map:
+            mkey = ns_map[obj_name]
+            real_exports = index.module_exports.get(mkey, set())
+            if real_exports and "*" not in real_exports and method_name not in real_exports:
+                add_finding(
+                    "MRC001",
+                    "HIGH",
+                    "DEFINITE",
+                    rel,
+                    sline,
+                    test_name,
+                    f"幽灵 Spy 目标：`{obj_name}.{method_name}` 不存在",
+                    f"模块 `{mkey}` 中不存在导出符号 `{method_name}`。",
+                    fix_hint="检查真实模块导出的函数名。",
+                )
+                continue
+            fspec = index.functions.get(f"{mkey}::{method_name}")
+        elif obj_name.endswith(".prototype"):
+            cls_alias = obj_name[: -len(".prototype")]
+            if cls_alias in sym_map:
+                mkey, orig_cls = sym_map[cls_alias]
+                fspec = index.functions.get(f"{mkey}::{orig_cls}.{method_name}")
+
+        if fspec:
+            result.resolved_mocks += 1
+            spy_vars[f"{obj_name}.{method_name}"] = fspec
+            prefix_line = tbody[: m_spy.start()].splitlines()[-1] if tbody[: m_spy.start()] else ""
+            m_assign = re.search(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$", prefix_line)
+            if m_assign:
+                spy_vars[m_assign.group(1)] = fspec
+            # Check chained `.mockReturnValue(...)` / `.mockResolvedValue(...)` / `.mockImplementation(...)`
+            m_chain = MOCK_CHAIN_RE.match(tbody[m_spy.end() :])
+            if m_chain:
+                chain_open = m_spy.end() + m_chain.end() - 1
+                arg_str, _ = extract_balanced(tbody, chain_open, "(", ")")
+                if arg_str is not None:
+                    _check_ts_mock_payload(
+                        fspec,
+                        m_chain.group(1),
+                        arg_str,
+                        sline,
+                        rel,
+                        test_name,
+                        obj_factories,
+                        index,
+                        result,
+                        add_finding,
+                    )
+        else:
+            result.ts_unresolved_mocks += 1
+
+    # Direct `mockFn.mockResolvedValue(...)` / `mockImplementation(...)`
+    for m_mv in MOCK_VALUE_CALL_RE.finditer(tbody):
+        if _in_spans(m_mv.start(), tbody_str_spans):
+            continue
+        target_expr = m_mv.group(1)
+        method_kind = m_mv.group(2)
+        mline = body_base_line + tbody.count("\n", 0, m_mv.start())
+        fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
+        paren_idx = m_mv.end() - 1
+        arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+        result.checked_mocks += 1
+        if fspec and arg_str is not None:
+            result.resolved_mocks += 1
+            _check_ts_mock_payload(
+                fspec,
+                method_kind,
+                arg_str,
+                mline,
+                rel,
+                test_name,
+                obj_factories,
+                index,
+                result,
+                add_finding,
+            )
+        else:
+            result.ts_unresolved_mocks += 1
+
+    # `vi.mocked(fn).mockResolvedValue(...)` / `mockImplementation(...)`
+    for m_vm in re.finditer(
+        r"\b(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce)\s*\(",
+        tbody,
+    ):
+        if _in_spans(m_vm.start(), tbody_str_spans):
+            continue
+        target_expr = m_vm.group(1)
+        method_kind = m_vm.group(2)
+        mline = body_base_line + tbody.count("\n", 0, m_vm.start())
+        fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
+        paren_idx = m_vm.end() - 1
+        arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+        result.checked_mocks += 1
+        if fspec and arg_str is not None:
+            result.resolved_mocks += 1
+            _check_ts_mock_payload(
+                fspec,
+                method_kind,
+                arg_str,
+                mline,
+                rel,
+                test_name,
+                obj_factories,
+                index,
+                result,
+                add_finding,
+            )
+        else:
+            result.ts_unresolved_mocks += 1
+
+    return spy_vars
 
 
 def _is_internal_ts_specifier(imp_path: str, ts_aliases: list[tuple[str, list[str]]]) -> bool:
@@ -709,12 +871,16 @@ def _audit_ts_expectations_and_calls(
     taut_cnt = 0
     weak_cnt = 0
 
-    # 1. Balanced scan of all `expect(...)` chains (supports nested parens, `.not.`, `.resolves.`, `.rejects.`, `expect.poll(...)`)
+    # 1. Balanced scan of all `expect(...)` chains (ignore matches inside string/regex literals)
+    tbody_str_spans = _compute_string_spans(tbody)
     dangling_cnt = 0
     for m_exp in re.finditer(r"\bexpect\.(?:assertions|hasAssertions)\s*\(", tbody):
-        real_cnt += 1
+        if not _in_spans(m_exp.start(), tbody_str_spans):
+            real_cnt += 1
 
     for m_exp in re.finditer(r"\bexpect(?:\.(?:poll|soft))?\s*\(", tbody):
+        if _in_spans(m_exp.start(), tbody_str_spans):
+            continue
         open_p = m_exp.end() - 1
         subj_raw, close_p = extract_balanced(tbody, open_p, "(", ")")
         if subj_raw is None:
@@ -735,13 +901,15 @@ def _audit_ts_expectations_and_calls(
         arg = (arg_raw or "").strip()
         has_not = bool(re.match(r"^\s*\.\s*not\b", tail))
 
-        # Check `toHaveBeenCalledWith(...)` signature binding (MRC003)
-        if matcher == "toHaveBeenCalledWith" and not has_not and arg_raw is not None:
+        # Check `toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith` signature binding (MRC003)
+        if matcher in CALL_MATCHERS and not has_not and arg_raw is not None:
             cline = body_base_line + tbody.count("\n", 0, m_exp.start())
             unwrapped_subj = re.sub(r"^(?:vi|jest)\.mocked\s*\(\s*|\s*\)$", "", primary_subj).strip()
             fspec = _resolve_ts_mock_func(unwrapped_subj, sym_map, ns_map, spy_vars, index)
             if fspec:
                 args = [a.strip() for a in _split_top_level(arg, seps={","}) if a.strip()]
+                if matcher == "toHaveBeenNthCalledWith" and args:
+                    args = args[1:]  # First argument is 1-based call index
                 has_spread = any(a.startswith("...") for a in args)
                 ca = CallAssertion(
                     pos_count=len(args),
@@ -759,7 +927,7 @@ def _audit_ts_expectations_and_calls(
                         rel_file,
                         cline,
                         test_name,
-                        f"`toHaveBeenCalledWith` 参数数量与真实签名冲突：`{fspec.name}`",
+                        f"`{matcher}` 参数数量与真实签名冲突：`{fspec.name}`",
                         sig_err,
                         target_ref=f"{fspec.file}:{fspec.line}",
                         fix_hint="对齐真实函数参数列表。",
@@ -776,6 +944,8 @@ def _audit_ts_expectations_and_calls(
 
     # 2. Node `node:assert` / Chai `assert(...)` & `assert.<method>(...)`
     for m_as in re.finditer(r"\bassert(?:\.([A-Za-z]+))?\s*\(", tbody):
+        if _in_spans(m_as.start(), tbody_str_spans):
+            continue
         method = m_as.group(1) or "ok"
         a_open = m_as.end() - 1
         a_arg, _ = extract_balanced(tbody, a_open, "(", ")")

@@ -21,11 +21,66 @@ TS_PRIMITIVE_MAP = {
     "object": "dict",
 }
 
-INTERFACE_RE = re.compile(r"\b(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\{")
+INTERFACE_RE = re.compile(
+    r"\b(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?(?:\s+extends\s+([^{]+))?\s*\{"
+)
 TYPE_OBJ_RE = re.compile(r"\b(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=\s*\{")
 FUNC_HEAD_RE = re.compile(r"\b(export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\(")
 ARROW_HEAD_RE = re.compile(r"\b(export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:<[^>(]*>)?\s*\(")
+CLASS_HEAD_RE = re.compile(
+    r"\b(export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?(?:\s+implements\s+[^{]+)?\s*\{"
+)
+CLASS_METHOD_RE = re.compile(
+    r"(?:^|[;\n}])\s*(?:(?:public|private|protected|static|readonly|override|async)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\("
+)
+_TS_CTRL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "constructor", "return", "new", "function"})
 EXPORT_CONST_RE = re.compile(r"\bexport\s+(?:const|let|var|class|enum|type|interface)\s+([A-Za-z_$][\w$]*)")
+
+
+def compute_ts_string_spans(text: str) -> list[tuple[int, int]]:
+    """Return sorted [(start, end)] intervals of all string / template / regex literals."""
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    spans.append((start, i))
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "/" and _is_regex_start(text, i):
+            end_rx = _skip_regex_literal(text, i)
+            if end_rx > i:
+                spans.append((i, end_rx))
+                i = end_rx + 1
+                continue
+        i += 1
+    return spans
+
+
+def in_ts_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
+    lo, hi = 0, len(spans) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        s, e = spans[mid]
+        if pos < s:
+            hi = mid - 1
+        elif pos > e:
+            lo = mid + 1
+        else:
+            return True
+    return False
 
 
 @dataclass
@@ -93,6 +148,8 @@ def ts_module_key(root: Path, path: Path) -> str:
 
 def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
     idx = TsRepoIndex()
+    raw_interface_bases: dict[str, tuple[str, list[str]]] = {}  # qname -> (mkey, [base_names])
+
     for path in ts_files:
         rel_file = path.resolve().relative_to(root.resolve()).as_posix()
         mkey = ts_module_key(root, path)
@@ -101,41 +158,79 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
 
         raw = path.read_text(encoding="utf-8", errors="replace")
         clean = strip_ts_comments(raw)
+        str_spans = compute_ts_string_spans(clean)
 
-        if re.search(r"\bexport\s+default\b", clean):
+        if any(not in_ts_spans(m.start(), str_spans) for m in re.finditer(r"\bexport\s+default\b", clean)):
             idx.has_default_export.add(mkey)
             idx.module_exports[mkey].add("default")
 
         for m_ec in EXPORT_CONST_RE.finditer(clean):
-            idx.module_exports[mkey].add(m_ec.group(1))
+            if not in_ts_spans(m_ec.start(), str_spans):
+                idx.module_exports[mkey].add(m_ec.group(1))
 
-        # 1. Extract interfaces & object type aliases
-        for regex in (INTERFACE_RE, TYPE_OBJ_RE):
-            for match in regex.finditer(clean):
-                sname = match.group(1)
-                brace_open = match.end() - 1
-                body, _ = extract_balanced(clean, brace_open, "{", "}")
-                if body is None:
-                    continue
-                line = clean.count("\n", 0, match.start()) + 1
-                fields = _parse_ts_interface_fields(body)
-                if fields:
-                    qname = f"{mkey}::{sname}"
-                    spec = SchemaSpec(
-                        name=sname,
-                        qualified_name=qname,
-                        file=rel_file,
-                        line=line,
-                        fields=fields,
-                        strict_keys=True,
-                        access_mode="dict",
-                    )
-                    idx.schemas[qname] = spec
-                    idx.schemas.setdefault(sname, spec)
-                    idx.module_exports[mkey].add(sname)
+        # 1. Extract interfaces (with optional `extends`) & object type aliases
+        for match in INTERFACE_RE.finditer(clean):
+            if in_ts_spans(match.start(), str_spans):
+                continue
+            sname = match.group(1)
+            extends_raw = match.group(2)
+            brace_open = match.end() - 1
+            body, _ = extract_balanced(clean, brace_open, "{", "}")
+            if body is None:
+                continue
+            line = clean.count("\n", 0, match.start()) + 1
+            fields = _parse_ts_interface_fields(body)
+            bases = (
+                [b.strip().split("<")[0].strip() for b in extends_raw.split(",") if b.strip()]
+                if extends_raw
+                else []
+            )
+            if fields or bases:
+                qname = f"{mkey}::{sname}"
+                spec = SchemaSpec(
+                    name=sname,
+                    qualified_name=qname,
+                    file=rel_file,
+                    line=line,
+                    fields=fields,
+                    strict_keys=True,
+                    access_mode="dict",
+                )
+                idx.schemas[qname] = spec
+                idx.schemas.setdefault(sname, spec)
+                idx.module_exports[mkey].add(sname)
+                if bases:
+                    raw_interface_bases[qname] = (mkey, bases)
+
+        for match in TYPE_OBJ_RE.finditer(clean):
+            if in_ts_spans(match.start(), str_spans):
+                continue
+            sname = match.group(1)
+            brace_open = match.end() - 1
+            body, _ = extract_balanced(clean, brace_open, "{", "}")
+            if body is None:
+                continue
+            line = clean.count("\n", 0, match.start()) + 1
+            fields = _parse_ts_interface_fields(body)
+            if fields:
+                qname = f"{mkey}::{sname}"
+                spec = SchemaSpec(
+                    name=sname,
+                    qualified_name=qname,
+                    file=rel_file,
+                    line=line,
+                    fields=fields,
+                    strict_keys=True,
+                    access_mode="dict",
+                )
+                idx.schemas[qname] = spec
+                idx.schemas.setdefault(sname, spec)
+                idx.module_exports[mkey].add(sname)
 
         # 2. Extract standard functions (balanced multi-line params & return types)
         for match in FUNC_HEAD_RE.finditer(clean):
+            if in_ts_spans(match.start(), str_spans):
+                continue
             is_exported = bool(match.group(1))
             fname = match.group(2)
             paren_open = match.end() - 1
@@ -148,6 +243,8 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
 
         # 3. Extract arrow functions (balanced multi-line params & return types)
         for match in ARROW_HEAD_RE.finditer(clean):
+            if in_ts_spans(match.start(), str_spans):
+                continue
             is_exported = bool(match.group(1))
             fname = match.group(2)
             paren_open = match.end() - 1
@@ -163,8 +260,25 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
             line = clean.count("\n", 0, match.start()) + 1
             _register_ts_func(idx, mkey, rel_file, fname, raw_params, raw_ret, line, is_exported)
 
+        # 3b. Extract class methods (`export class Foo { bar(x: number): Ret { ... } }`)
+        for match in CLASS_HEAD_RE.finditer(clean):
+            if in_ts_spans(match.start(), str_spans):
+                continue
+            is_exported = bool(match.group(1))
+            cls_name = match.group(2)
+            if is_exported:
+                idx.module_exports[mkey].add(cls_name)
+            brace_open = match.end() - 1
+            cls_body, _ = extract_balanced(clean, brace_open, "{", "}")
+            if cls_body is None:
+                continue
+            cls_body_base_line = clean.count("\n", 0, brace_open + 1) + 1
+            _index_ts_class_methods(idx, mkey, rel_file, cls_name, cls_body, cls_body_base_line)
+
         # 4. Record `export { a, b as c }` and `export * from '...'`
         for exp_match in re.finditer(r"\bexport\s*(?:type\s*)?\{([^}]+)\}", clean):
+            if in_ts_spans(exp_match.start(), str_spans):
+                continue
             for part in exp_match.group(1).split(","):
                 tok = part.replace("type ", "").strip()
                 if not tok:
@@ -175,11 +289,101 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
                 else:
                     idx.module_exports[mkey].add(tok)
 
-        if re.search(r"\bexport\s+\*\s+from\b", clean):
+        if any(not in_ts_spans(m.start(), str_spans) for m in re.finditer(r"\bexport\s+\*\s+from\b", clean)):
             # Wildcard re-export module: mark exports open by clearing strict emptiness
             idx.module_exports[mkey].add("*")
 
+    # Pass 2: Merge inherited `interface extends` fields
+    for _ in range(3):
+        changed_any = False
+        for qname, (mkey, bases) in raw_interface_bases.items():
+            child = idx.schemas.get(qname)
+            if child is None:
+                continue
+            merged: dict[str, FieldSpec] = {}
+            for bname in bases:
+                bspec = idx.schemas.get(f"{mkey}::{bname}") or idx.schemas.get(bname)
+                if bspec is not None:
+                    merged.update(bspec.fields)
+            merged.update(child.fields)
+            if merged != child.fields:
+                child.fields = merged
+                changed_any = True
+        if not changed_any:
+            break
+
     return idx
+
+
+def _index_ts_class_methods(
+    idx: TsRepoIndex,
+    mkey: str,
+    rel_file: str,
+    cls_name: str,
+    cls_body: str,
+    body_base_line: int,
+) -> None:
+    """Scan top-level methods inside a TS/JS class body."""
+    i = 0
+    n = len(cls_body)
+    depth = 0
+    in_str: str | None = None
+    while i < n:
+        ch = cls_body[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if depth == 0:
+            m = CLASS_METHOD_RE.match(cls_body, i)
+            if m:
+                mname = m.group(1)
+                if mname not in _TS_CTRL_KEYWORDS:
+                    paren_open = m.end() - 1
+                    raw_params, paren_close = extract_balanced(cls_body, paren_open, "(", ")")
+                    if raw_params is not None:
+                        raw_ret = _extract_func_return_annotation(cls_body, paren_close + 1, stop_tokens={"{", ";"})
+                        line = body_base_line + cls_body.count("\n", 0, m.start(1))
+                        params = _parse_ts_params(raw_params)
+                        ret_schema, is_coll = _parse_ts_return_type(raw_ret)
+                        qname = f"{mkey}::{cls_name}.{mname}"
+                        idx.functions[qname] = FuncSpec(
+                            name=f"{cls_name}.{mname}",
+                            qualified_name=qname,
+                            module_key=mkey,
+                            file=rel_file,
+                            line=line,
+                            params=params,
+                            return_schema=ret_schema,
+                            return_is_collection=is_coll,
+                            is_method=True,
+                        )
+                        # Advance past method body `{ ... }` if present
+                        body_brace = cls_body.find("{", paren_close + 1)
+                        semi_pos = cls_body.find(";", paren_close + 1)
+                        if body_brace != -1 and (semi_pos == -1 or body_brace < semi_pos):
+                            _, close_b = extract_balanced(cls_body, body_brace, "{", "}")
+                            i = close_b + 1
+                            continue
+                        i = paren_close + 1
+                        continue
+        i += 1
 
 
 def _register_ts_func(
@@ -352,7 +556,8 @@ def _parse_ts_interface_fields(body: str) -> dict[str, FieldSpec]:
         fname = m.group(1).strip("'\"")
         opt_q, raw_type = m.group(2), m.group(3).strip()
         tag, allows_null, lits = _parse_ts_type_expr(raw_type)
-        required = opt_q != "?" and not _has_undefined_union(raw_type)
+        # In TypeScript, `x: T | undefined` still requires key `x` (unlike `x?: T`).
+        required = opt_q != "?"
         if allows_null and tag != "any" and "none" not in tag:
             tag = f"{tag}|none"
         fields[fname] = FieldSpec(name=fname, type_tag=tag, required=required, literals=lits)
