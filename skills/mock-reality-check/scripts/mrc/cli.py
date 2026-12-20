@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .discover import RepoLayout, discover_repo, git_changed_lines
 from .models import AuditSummary, Finding
-from .mutator import run_micro_mutations
+from .mutator import BaselineFailureError, DEFAULT_MAX_MUTANT_TIMEOUT, run_micro_mutations
 from .py_auditor import audit_python_tests
 from .py_indexer import index_python_sources
 from .report import RULE_CATALOG, write_reports
@@ -63,8 +63,20 @@ def _build_parser() -> argparse.ArgumentParser:
         if cmd_name in ("mutate", "verify"):
             sp.add_argument("--target", nargs="*", help="Specific source file(s) relative to repo to mutate")
             sp.add_argument("--tests", nargs="*", help="Specific test file(s) relative to repo to execute")
-            sp.add_argument("--cmd", help="Custom test command string (auto-detected if omitted)")
-            sp.add_argument("--max-mutants", type=int, default=20, help="Maximum mutants to run (default: 20)")
+            sp.add_argument("--cmd", help="Custom test command string (auto-detected if omitted; parsed with platform shlex rules)")
+            sp.add_argument("--max-mutants", type=int, default=20, help="Maximum mutants to run (must be >= 1; default: 20)")
+            sp.add_argument(
+                "--max-mutant-timeout",
+                type=float,
+                default=DEFAULT_MAX_MUTANT_TIMEOUT,
+                help=f"Per-mutant timeout cap in seconds (default: {int(DEFAULT_MAX_MUTANT_TIMEOUT)}s)",
+            )
+            sp.add_argument(
+                "--mutation-budget",
+                type=float,
+                default=0.0,
+                help="Total mutation time budget in seconds (0 = unlimited; remaining mutants marked SKIPPED)",
+            )
             sp.add_argument(
                 "--env",
                 action="append",
@@ -158,29 +170,50 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
     mutants = []
     mutation_meta: dict[str, object] = {}
+    baseline_failed = False
+    baseline_err_msg = ""
     if args.command in ("mutate", "verify"):
         max_mutants = getattr(args, "max_mutants", 20)
         if max_mutants < 1:
             raise RuntimeError(f"--max-mutants 必须为 >= 1 的正整数，当前值为：{max_mutants}")
+        max_mutant_timeout = float(getattr(args, "max_mutant_timeout", DEFAULT_MAX_MUTANT_TIMEOUT))
+        if max_mutant_timeout <= 0:
+            raise RuntimeError(f"--max-mutant-timeout 必须 > 0，当前值为：{max_mutant_timeout}")
+        mutation_budget = float(getattr(args, "mutation_budget", 0.0))
+        if mutation_budget < 0:
+            raise RuntimeError(f"--mutation-budget 不能为负数，当前值为：{mutation_budget}")
         target_paths = [_resolve_rel_file(repo_root, t) for t in args.target] if getattr(args, "target", None) else None
         test_paths = [_resolve_rel_file(repo_root, t) for t in args.tests] if getattr(args, "tests", None) else None
         sandbox_dir = out_dir.parent / ".sandbox"
-        mutants, mut_findings, mutation_meta = run_micro_mutations(
-            layout=layout,
-            sandbox_root=sandbox_dir,
-            target_files=target_paths,
-            test_files=test_paths,
-            changed_lines=changed,
-            custom_cmd=getattr(args, "cmd", None),
-            max_mutants=max_mutants,
-            start_seq=len(findings) + 1,
-            extra_env_names=getattr(args, "env", None),
-            no_share=bool(getattr(args, "no_share", False)),
-            copy_dotenv=bool(getattr(args, "copy_dotenv", False)),
-        )
-        if not mutants:
-            mutation_meta["zero_candidates"] = True
-        findings.extend(mut_findings)
+        try:
+            mutants, mut_findings, mutation_meta = run_micro_mutations(
+                layout=layout,
+                sandbox_root=sandbox_dir,
+                target_files=target_paths,
+                test_files=test_paths,
+                changed_lines=changed,
+                custom_cmd=getattr(args, "cmd", None),
+                max_mutants=max_mutants,
+                start_seq=len(findings) + 1,
+                extra_env_names=getattr(args, "env", None),
+                no_share=bool(getattr(args, "no_share", False)),
+                copy_dotenv=bool(getattr(args, "copy_dotenv", False)),
+                max_mutant_timeout=max_mutant_timeout,
+                mutation_budget=mutation_budget,
+            )
+            if not mutants:
+                mutation_meta["zero_candidates"] = True
+            findings.extend(mut_findings)
+        except BaselineFailureError as exc:
+            baseline_failed = True
+            baseline_err_msg = str(exc)
+            mutation_meta = {
+                "working_copy_isolated": False,
+                "baseline_failed": True,
+                "baseline_exit_code": exc.exit_code,
+                "baseline_error": baseline_err_msg,
+                "baseline_output_tail": exc.output_tail,
+            }
 
     # Renumber sequentially
     for idx_f, item in enumerate(findings, start=1):
@@ -207,6 +240,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         print(json_path.read_text(encoding="utf-8"))
     else:
         _print_concise_summary(summary, md_path)
+
+    if baseline_failed:
+        print(f"[mrc ERROR] {baseline_err_msg}", file=sys.stderr)
+        return 3
 
     return _compute_exit_code(
         findings,

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -17,6 +19,7 @@ from typing import Any
 
 from .discover import IGNORE_DIRS, RepoLayout
 from .models import Finding, MutantOutcome
+from .ts_indexer import compute_ts_string_spans, in_ts_spans, strip_ts_comments
 
 # Cross-platform minimal environment variable allowlist (matched case-insensitively).
 DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
@@ -40,7 +43,97 @@ DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
 
 MAX_SINGLE_COPY_BYTES = 50 * 1024 * 1024  # 50 MB per-file copy cap
 MAX_OUTPUT_TAIL_CHARS = 2048
+DEFAULT_MAX_MUTANT_TIMEOUT = 120.0
 SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
+
+
+class BaselineFailureError(RuntimeError):
+    """Raised when baseline test execution fails or times out before mutation."""
+
+    def __init__(self, message: str, exit_code: int | None = None, output_tail: str = "") -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.output_tail = output_tail
+
+
+def _run_with_group_timeout(
+    cmd: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    timeout: float,
+) -> tuple[int, str, str]:
+    """Run subprocess in its own process group and kill the entire group/tree on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(cwd),
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+            )
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        else:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            out_after, err_after = proc.communicate(timeout=5)
+        except Exception:
+            out_after, err_after = "", ""
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or out_after or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or err_after or "")
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout, output=out_s, stderr=err_s) from exc
+
+
+def _select_round_robin(per_file_cands: list[list[CandidateMutant]], max_mutants: int) -> list[CandidateMutant]:
+    """Deterministically sample up to max_mutants by round-robin across source files."""
+    selected: list[CandidateMutant] = []
+    idx = 0
+    while len(selected) < max_mutants:
+        progressed = False
+        for bucket in per_file_cands:
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                progressed = True
+                if len(selected) >= max_mutants:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
+def _decode_source_bytes(raw: bytes) -> tuple[str, str]:
+    """Decode source bytes while remembering encoding for lossless mutation rewrite."""
+    for enc in ("utf-8", "utf-8-sig", "gbk", "latin-1"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8"
 
 _INFRA_ERROR_RE = re.compile(
     r"(?:ERROR collecting|Interrupted: \d+ errors? during collection|"
@@ -92,6 +185,8 @@ def run_micro_mutations(
     extra_env_names: list[str] | None = None,
     no_share: bool = False,
     copy_dotenv: bool = False,
+    max_mutant_timeout: float = DEFAULT_MAX_MUTANT_TIMEOUT,
+    mutation_budget: float = 0.0,
 ) -> tuple[list[MutantOutcome], list[Finding], dict[str, Any]]:
     """在工作副本改写目标源文件并运行测试；工作副本非安全隔离环境，仅对可信项目运行。"""
     root = layout.root
@@ -99,18 +194,23 @@ def run_micro_mutations(
     if changed_lines is not None and not target_files:
         sources = [p for p in sources if p.resolve().relative_to(root).as_posix() in changed_lines]
 
-    candidates: list[CandidateMutant] = []
-    for src_path in sources:
+    sorted_sources = sorted(sources, key=lambda p: p.resolve().relative_to(root).as_posix())
+    per_file_cands: list[list[CandidateMutant]] = []
+    total_candidates = 0
+    for src_path in sorted_sources:
         rel = src_path.resolve().relative_to(root).as_posix()
         line_filter = changed_lines.get(rel) if changed_lines is not None else None
+        file_cands: list[CandidateMutant] = []
         if src_path.suffix == ".py":
-            candidates.extend(_generate_py_mutants(src_path, rel, line_filter))
-        elif src_path.suffix in (".ts", ".tsx", ".js", ".jsx") and not src_path.name.endswith(".d.ts"):
-            candidates.extend(_generate_ts_mutants(src_path, rel, line_filter))
-        if len(candidates) >= max_mutants:
-            break
+            file_cands = _generate_py_mutants(src_path, rel, line_filter)
+        elif src_path.suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") and not src_path.name.endswith(".d.ts"):
+            file_cands = _generate_ts_mutants(src_path, rel, line_filter)
+        if file_cands:
+            per_file_cands.append(file_cands)
+            total_candidates += len(file_cands)
 
-    candidates = candidates[:max_mutants]
+    candidates = _select_round_robin(per_file_cands, max_mutants)
+    covered_files = sorted({c.rel_file for c in candidates})
     meta: dict[str, Any] = {
         "working_copy_isolated": False,
         "no_share": no_share,
@@ -119,13 +219,20 @@ def run_micro_mutations(
         "shared_dirs": [],
         "skipped_paths": [],
         "dotenv_skipped": [],
+        "sampling_strategy": "deterministic_round_robin_by_file",
+        "total_candidates": total_candidates,
+        "selected_mutants": len(candidates),
+        "covered_source_files": len(covered_files),
+        "total_source_files": len(sorted_sources),
+        "max_mutant_timeout_sec": max_mutant_timeout,
+        "mutation_budget_sec": mutation_budget,
     }
     if not candidates:
         return [], [], meta
 
-    cmd = _resolve_test_command(layout, test_files, custom_cmd)
+    cmd = _resolve_test_command(layout, test_files, custom_cmd, target_files=target_files or sorted_sources)
     if not cmd:
-        raise RuntimeError("未检测到可执行的测试运行器（pytest / unittest / vitest / jest），请通过 --cmd 指定测试命令。")
+        raise RuntimeError("未检测到可执行的测试运行器（pytest / vitest / jest），请通过 --cmd 指定测试命令。")
 
     # 在调用方指定的目录下创建独立运行文件夹。
     run_sandbox = sandbox_root / f"run_{os.getpid()}_{int(time.time() * 1000)}"
@@ -140,7 +247,11 @@ def run_micro_mutations(
 
     try:
         created_junctions, copy_meta = _copy_repo_to_sandbox(
-            root, sandbox_work, no_share=no_share, copy_dotenv=copy_dotenv
+            root,
+            sandbox_work,
+            no_share=no_share,
+            copy_dotenv=copy_dotenv,
+            sandbox_root=sandbox_root,
         )
         meta.update(copy_meta)
         env, passed_env_names = _build_sandbox_env(sandbox_tmp, extra_env_names=extra_env_names)
@@ -148,72 +259,92 @@ def run_micro_mutations(
 
         # 1. Baseline check on unmutated code
         t0 = time.perf_counter()
-        base_proc = subprocess.run(
-            cmd,
-            cwd=str(sandbox_work),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-        )
+        baseline_timeout = min(max_mutant_timeout, 60.0) if max_mutant_timeout > 0 else 60.0
+        try:
+            base_rc, base_out, base_err = _run_with_group_timeout(cmd, sandbox_work, env, timeout=baseline_timeout)
+        except subprocess.TimeoutExpired as exc:
+            out_tail = _tail_output(exc.output or "", exc.stderr or "")
+            raise BaselineFailureError(
+                f"基线测试超时（>{baseline_timeout:.1f}s），无法执行变异审计。",
+                exit_code=None,
+                output_tail=out_tail,
+            ) from exc
         base_sec = time.perf_counter() - t0
-        if base_proc.returncode != 0:
-            out_tail = (base_proc.stdout + "\n" + base_proc.stderr).strip()[-400:]
-            raise RuntimeError(
-                f"基线测试在未注入变异前已失败（exit={base_proc.returncode}），无法执行变异审计"
-                f"（提示：默认仅透传必需环境变量且不复制 .env*，若测试依赖特定环境变量请使用 --env NAME 放行，或使用 --copy-dotenv）：\n{out_tail}"
+        if base_rc != 0:
+            out_tail = _tail_output(base_out, base_err)
+            raise BaselineFailureError(
+                f"基线测试在未注入变异前已失败（exit={base_rc}），无法执行变异审计"
+                f"（提示：默认仅透传必需环境变量且不复制 .env*，若测试依赖特定环境变量请使用 --env NAME 放行，或使用 --copy-dotenv）：\n{out_tail}",
+                exit_code=base_rc,
+                output_tail=out_tail,
             )
 
-        per_timeout = max(5.0, base_sec * 4.0)
+        per_timeout = min(max_mutant_timeout, max(5.0, base_sec * 4.0))
+        meta["effective_per_mutant_timeout_sec"] = round(per_timeout, 2)
+        budget_start = time.perf_counter()
 
-        # 2. Execute each mutant in sandbox
+        # 2. Execute each mutant in working copy
         for idx_m, cand in enumerate(candidates, start=1):
             mid = f"M-{idx_m:03d}"
+            if mutation_budget > 0 and (time.perf_counter() - budget_start) >= mutation_budget:
+                outcomes.append(
+                    MutantOutcome(
+                        mutant_id=mid,
+                        operator=cand.operator,
+                        file=cand.rel_file,
+                        line=cand.line,
+                        original_line=cand.original_line.strip(),
+                        mutated_line=cand.mutated_line.strip(),
+                        status="SKIPPED",
+                        duration_ms=0,
+                        exit_code=None,
+                        output_tail="",
+                        classification_note=f"skipped: mutation budget ({mutation_budget:.1f}s) exhausted",
+                    )
+                )
+                continue
+
             sfile = sandbox_work / cand.rel_file
-            orig_text = sfile.read_text(encoding="utf-8", errors="replace")
+            orig_bytes = sfile.read_bytes()
+            orig_text, orig_enc = _decode_source_bytes(orig_bytes)
             lines = orig_text.splitlines(keepends=True)
             line_ending = "\r\n" if lines[cand.line - 1].endswith("\r\n") else ("\n" if lines[cand.line - 1].endswith("\n") else "")
             lines[cand.line - 1] = cand.mutated_line + line_ending
             if sfile.exists():
                 sfile.unlink()
-            sfile.write_text("".join(lines), encoding="utf-8")
+            sfile.write_bytes("".join(lines).encode(orig_enc, errors="replace"))
 
             # Remove stale bytecode cache for mutated file so Python re-compiles immediately
             _purge_pyc_for(sfile)
+
+            eff_timeout = per_timeout
+            if mutation_budget > 0:
+                rem = max(0.5, mutation_budget - (time.perf_counter() - budget_start))
+                eff_timeout = min(per_timeout, rem)
 
             mt0 = time.perf_counter()
             exit_code: int | None = None
             output_tail = ""
             classification_note = ""
             try:
-                mproc = subprocess.run(
-                    cmd,
-                    cwd=str(sandbox_work),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=per_timeout,
-                )
+                mrc, mout, merr = _run_with_group_timeout(cmd, sandbox_work, env, timeout=eff_timeout)
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
-                exit_code = mproc.returncode
-                output_tail = _tail_output(mproc.stdout or "", mproc.stderr or "")
-                if mproc.returncode == 0:
+                exit_code = mrc
+                output_tail = _tail_output(mout, merr)
+                if mrc == 0:
                     status = "SURVIVED"
                 else:
-                    status, classification_note = _classify_mutant_failure(mproc.returncode, output_tail, cmd)
+                    status, classification_note = _classify_mutant_failure(mrc, output_tail, cmd)
             except subprocess.TimeoutExpired as exc:
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
                 status = "TIMEOUT"
-                out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+                out_s = exc.output.decode("utf-8", errors="replace") if isinstance(exc.output, bytes) else (exc.output or "")
                 err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
                 output_tail = _tail_output(out_s, err_s)
-                classification_note = f"timed out after {per_timeout:.1f}s (not counted as KILLED)"
+                classification_note = f"timed out after {eff_timeout:.1f}s (not counted as KILLED)"
             finally:
-                sfile.write_text(orig_text, encoding="utf-8")
+                # Byte-exact restore so non-UTF-8 files are never corrupted
+                sfile.write_bytes(orig_bytes)
                 _purge_pyc_for(sfile)
 
             outcome = MutantOutcome(
@@ -292,8 +423,10 @@ def _copy_repo_to_sandbox(
     dst_root: Path,
     no_share: bool = False,
     copy_dotenv: bool = False,
+    sandbox_root: Path | None = None,
 ) -> tuple[list[Path], dict[str, Any]]:
     src_resolved = src_root.resolve()
+    sandbox_resolved = sandbox_root.resolve() if sandbox_root else None
     junctions: list[Path] = []
     shared_dirs: list[str] = []
     skipped_paths: list[str] = []
@@ -314,7 +447,10 @@ def _copy_repo_to_sandbox(
         cur_path = Path(cur_dir).resolve()
         ignored: set[str] = set()
         for n in names:
-            if n.startswith(".mrc"):
+            if n.startswith(".mrc") or n == ".sandbox":
+                ignored.add(n)
+                continue
+            if sandbox_resolved is not None and (cur_path / n).resolve() == sandbox_resolved:
                 ignored.add(n)
                 continue
             if n in IGNORE_DIRS:
@@ -391,33 +527,70 @@ def _purge_pyc_for(py_file: Path) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+def _detect_js_runner(root: Path) -> str | None:
+    """Detect vitest or jest from package.json dependencies or scripts (structured JSON parse)."""
+    pkg_json = root / "package.json"
+    if not pkg_json.is_file():
+        return None
+    try:
+        data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    deps: set[str] = set()
+    for section in ("devDependencies", "dependencies", "peerDependencies"):
+        sec = data.get(section)
+        if isinstance(sec, dict):
+            deps.update(sec.keys())
+    scripts = data.get("scripts") if isinstance(data.get("scripts"), dict) else {}
+    test_script = str(scripts.get("test", ""))
+    if "vitest" in deps or re.search(r"\bvitest\b", test_script):
+        return "vitest"
+    if "jest" in deps or re.search(r"\bjest\b", test_script):
+        return "jest"
+    return None
+
+
 def _resolve_test_command(
     layout: RepoLayout,
     test_files: list[Path] | None,
     custom_cmd: str | None,
+    target_files: list[Path] | None = None,
 ) -> list[str] | None:
     if custom_cmd:
         return shlex.split(custom_cmd, posix=(os.name != "nt"))
 
     rel_tests = [p.resolve().relative_to(layout.root).as_posix() for p in test_files] if test_files else []
+    ts_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
-    if layout.py_tests or (test_files and any(p.suffix == ".py" for p in test_files)):
-        return [sys.executable, "-m", "pytest", "-q", "--tb=line", *rel_tests]
+    prefer_ts = False
+    if test_files and all(p.suffix in ts_exts for p in test_files):
+        prefer_ts = True
+    elif not test_files and target_files and all(p.suffix in ts_exts for p in target_files):
+        prefer_ts = True
 
-    pkg_json = layout.root / "package.json"
-    if pkg_json.exists():
-        text = pkg_json.read_text(encoding="utf-8", errors="replace")
+    def _ts_cmd() -> list[str] | None:
+        runner = _detect_js_runner(layout.root)
+        if not runner:
+            return None
         npx = "npx.cmd" if os.name == "nt" else "npx"
-        if "vitest" in text:
-            return [npx, "vitest", "run", *rel_tests]
-        if "jest" in text:
-            return [npx, "jest", "--runInBand", *rel_tests]
+        if runner == "vitest":
+            return [npx, "--no-install", "vitest", "run", *rel_tests]
+        return [npx, "--no-install", "jest", "--runInBand", *rel_tests]
 
-    return None
+    def _py_cmd() -> list[str] | None:
+        if layout.py_tests or (test_files and any(p.suffix == ".py" for p in test_files)):
+            return [sys.executable, "-m", "pytest", "-q", "--tb=line", *rel_tests]
+        return None
+
+    if prefer_ts:
+        return _ts_cmd() or _py_cmd()
+    return _py_cmd() or _ts_cmd()
 
 
 def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
-    raw = src_path.read_text(encoding="utf-8", errors="replace")
+    raw, _ = _decode_source_bytes(src_path.read_bytes())
     try:
         tree = ast.parse(raw, filename=str(src_path))
     except SyntaxError:
@@ -553,11 +726,25 @@ def _split_inline_comment(line: str) -> tuple[str, str]:
 
 
 def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
-    lines = src_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    raw, _ = _decode_source_bytes(src_path.read_bytes())
+    clean = strip_ts_comments(raw)
+    str_spans = compute_ts_string_spans(clean)
+    orig_lines = raw.splitlines()
+    clean_lines = clean.splitlines()
+
+    # Precompute line start offsets in `clean` to map line-local positions to file offsets
+    line_offsets: list[int] = []
+    offset = 0
+    for ln in clean_lines:
+        line_offsets.append(offset)
+        offset += len(ln) + 1  # assumes '\n' after splitlines on normalized clean
+
     mutants: list[CandidateMutant] = []
     replacements = [
         ("COND_FLIP", " !== ", " === "),
         ("COND_FLIP", " === ", " !== "),
+        ("COND_FLIP", " != ", " == "),
+        ("COND_FLIP", " == ", " != "),
         ("COND_FLIP", " >= ", " < "),
         ("COND_FLIP", " <= ", " > "),
         ("COND_FLIP", " > ", " <= "),
@@ -568,19 +755,34 @@ def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
         ("BOOL_CONST_FLIP", "return false", "return true"),
         ("ARITH_OP_FLIP", " + ", " - "),
         ("ARITH_OP_FLIP", " - ", " + "),
+        ("ARITH_OP_FLIP", " * ", " / "),
     ]
-    for idx, orig in enumerate(lines, start=1):
+    for idx, (orig, clean_ln) in enumerate(zip(orig_lines, clean_lines), start=1):
         if line_filter is not None and idx not in line_filter:
             continue
-        s = orig.strip()
-        if not s or s.startswith(("//", "/*", "*", "import ", "export interface", "interface ", "type ", "console.")):
+        s = clean_ln.strip()
+        if not s or s.startswith(("import ", "export interface", "interface ", "type ", "console.")):
             continue
+        base_off = line_offsets[idx - 1]
         for op, old, new in replacements:
-            if old in orig:
-                # Avoid mutating TS generic `<T>` or arrow `=>`
-                if old in (" < ", " > ") and ("=>" in orig and orig.index(old) > orig.index("=>")):
-                    pass
-                mut = orig.replace(old, new, 1)
+            search_pos = 0
+            found_pos = -1
+            while True:
+                pos = clean_ln.find(old, search_pos)
+                if pos == -1:
+                    break
+                if in_ts_spans(base_off + pos + 1, str_spans):
+                    search_pos = pos + len(old)
+                    continue
+                # Guard against TS generics `<T>` or arrow `=>`
+                if old in (" < ", " > "):
+                    if "=>" in clean_ln or re.search(r"[A-Za-z_$][\w$]*\s*<[^>]+>", clean_ln):
+                        search_pos = pos + len(old)
+                        continue
+                found_pos = pos
+                break
+            if found_pos != -1 and orig[found_pos : found_pos + len(old)] == old:
+                mut = orig[:found_pos] + new + orig[found_pos + len(old) :]
                 mutants.append(
                     CandidateMutant(
                         operator=op,

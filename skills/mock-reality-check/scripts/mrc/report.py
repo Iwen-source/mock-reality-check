@@ -121,6 +121,19 @@ def render_markdown(summary: AuditSummary) -> str:
             f"TIMEOUT `{counts['TIMEOUT']}` / ERROR `{counts['ERROR']}`{extra_skip} / 执行分母 `{executed}`）"
         )
         lines.append("- 计分口径：`KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（TIMEOUT 与 ERROR 不计入击杀，SKIPPED 不计入分母）。")
+        total_cands = summary.mutation_meta.get("total_candidates")
+        cov_files = summary.mutation_meta.get("covered_source_files")
+        tot_files = summary.mutation_meta.get("total_source_files")
+        if total_cands is not None and cov_files is not None and tot_files is not None:
+            lines.append(
+                f"- 变异采样覆盖：从 `{total_cands}` 个候选中按文件轮询抽取 `{len(summary.mutants)}` 个，"
+                f"覆盖业务源文件 `{cov_files}/{tot_files}` 个。"
+            )
+    elif summary.mutation_meta.get("baseline_failed"):
+        lines.append("- **变异未执行：基线测试失败**（静态审计发现已保留；请先修复基线测试或通过 `--env` 放行必需环境变量）。")
+        base_tail = summary.mutation_meta.get("baseline_output_tail") or ""
+        if base_tail:
+            lines.extend(["", "```text", str(base_tail), "```"])
     elif summary.mutation_meta.get("zero_candidates"):
         lines.append("- **警告**：未生成有效变异候选，本报告不构成变异验证。")
     if summary.mutation_meta:
