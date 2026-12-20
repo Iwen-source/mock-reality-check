@@ -68,10 +68,10 @@
 
 `mutate` / `verify` 会实际运行项目测试，需使用可信项目及用户授权的运行环境。
 
-1. 在 `<out>/../.sandbox` 建立工作副本：环境变量默认按必需白名单透传（`--env NAME` 显式放行），`.env*` 默认不复制（`--copy-dotenv` 显式启用），数据目录与大文件采用复制（不再硬链接或链接共享 `data`/`uploads`/`public`/`assets`），`node_modules`/`.cache`/`.turbo` 默认链接共享（可用 `--no-share` 禁用）。工作副本仍非安全隔离环境，继承当前用户权限与网络访问能力。
-2. 候选按文件确定性轮询抽样（`--max-mutants >= 1`）。有候选时先执行未变异基线；基线失败时仍写出静态报告（标注变异未执行）并返回退出码 3。单变异超时为 `min(--max-mutant-timeout, max(5s, 4 × T_base))`（默认上限 120s），并支持 `--mutation-budget` 总预算与进程组回收。
-3. Python 用 AST 选择候选行并进行 `compile()` 检查（算子：`COND_FLIP`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在剥离注释/字符串区间后进行文本替换并避开泛型/箭头（算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
-4. 测试命令返回 0 记为 `SURVIVED` 并产生 `MRC007`；非零退出按启发式区分业务失败（`KILLED`）与收集/语法/依赖错误（`ERROR`），超时单列 `TIMEOUT`，超预算单列 `SKIPPED`。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（`TIMEOUT` 与 `ERROR` 不计入击杀，`SKIPPED` 不计入分母）。每个变异均留存退出码与末 2KB 输出尾部供复核。
+1. 在 `<out>/../.sandbox` 建立工作副本：环境变量默认按必需白名单透传（`--env NAME` 显式放行），`.env*` 默认不复制（`--copy-dotenv` 显式启用），默认全复制模式不共享原仓库目录（`--share-deps` 可显式链接根级 `node_modules`/`.cache`/`.turbo`，此时写入会落回原仓库；单文件 >50MB、嵌套 `node_modules` 跳过并在报告列出）。工作副本仍非安全隔离环境，继承当前用户权限与网络访问能力。
+2. 候选按文件确定性轮询抽样（`--max-mutants >= 1`）。有候选时先执行未变异基线；基线失败或无运行器时仍写出静态报告（保留 `mutation_meta` 并标注变异未执行）并返回退出码 3。单变异超时为 `min(--max-mutant-timeout, max(5s, 4 × T_base))`（默认上限 120s，基线上限 `min(this, 60s)`），并支持 `--mutation-budget` 总预算与进程组回收。
+3. Python 用 AST 选择候选行并进行 `compile()` 检查（算子：`COND_FLIP`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在规范化 CRLF 并剥离注释/字符串区间后进行文本替换并避开泛型/箭头（二元运算符要求带空格；算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
+4. 测试命令返回 0 记为 `SURVIVED` 并产生 `MRC007`；非零退出按启发式区分业务失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，附 `[POSSIBLE]` 标注），超时单列 `TIMEOUT`，超预算单列 `SKIPPED`。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（`TIMEOUT` 与 `ERROR` 不计入击杀，`SKIPPED` 不计入分母）。每个变异均留存退出码与脱敏后的末 2KB 输出尾部供复核；若全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED` 或零候选，退出码为 1 并在报告显式警告无有效结论。
 
 **存活不自动证明测试有错。** 需要判断变异是否改变可达业务行为、测试选择是否正确；等价变异不应靠无意义断言“消灭”。非零退出也可能来自语法、依赖或基础设施错误，不能把所有 KILLED 都解释为业务断言成功。没有候选时零发现不表示有效执行了变异验证。
 

@@ -70,8 +70,8 @@ fi
 ## 工作副本边界
 
 `mutate` / `verify` 会执行项目测试，在 `<out>/../.sandbox` 建工作副本并修改副本目标文件。**副本不是安全隔离环境**：
-- 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值）；`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
-- `data`、`uploads`、`public`、`assets` 与大文件默认采用复制（单文件 >50MB 跳过并在报告标注），不再通过硬链接或目录链接共享；`node_modules`、`.cache`、`.turbo` 默认链接共享（测试写入可落回原仓库，可用 `--no-share` 改为全复制）。
+- 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值；注意白名单包含 `HOME`/`USERPROFILE`/`PYTHONPATH`/`NODE_OPTIONS`）；`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
+- 默认全复制模式（不共享原仓库目录，单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 跳过并在报告列明）；如需提速可显式传 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。
 - 目标测试仍继承当前用户权限与网络访问能力，可能访问外部系统；临时目录重定向不能约束所有第三方写入。
 
 需要强隔离时使用容器、虚拟机或操作系统限制；不应对不可信代码、生产凭据或真实业务数据直接执行验证。按宿主约束选择副本、虚拟环境和输出目录。
@@ -92,6 +92,6 @@ python "$SKILL_DIR/scripts/mrc.py" explain <repo> --finding F-001 --out <报告�
 python "$SKILL_DIR/scripts/mrc.py" explain --rule MRC002
 ```
 
-`0` 为未达到当前规则阈值（且 `mutate`/`verify` 实际执行了变异）；`1` 为 MED 警告，或 `mutate`/`verify` 零候选（未构成有效变异验证）；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线失败（`verify` 基线失败时仍会写出静态报告）。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
+`0` 为未达到当前规则阈值（且 `mutate`/`verify` 产生了有效 `KILLED`/`SURVIVED` 结论）；`1` 为 MED 警告，或 `mutate`/`verify` 零候选 / 全 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效变异结论）；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线失败或无可用运行器（`verify` 仍会写出静态报告）。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
 
 完整规则和示例：[references/rules.md](references/rules.md)。

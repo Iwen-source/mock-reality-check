@@ -2,7 +2,7 @@
   "name": "mock-reality-check",
   "displayName": "Mock Reality Check",
   "description": "审查 Python 与 TypeScript/JavaScript 测试中可识别的 Mock 契约、调用断言和弱断言，按授权执行有限微变异并生成源码证据报告。",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": {
     "name": "Iwen-source",
     "url": "https://github.com/Iwen-source"
