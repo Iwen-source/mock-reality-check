@@ -13,9 +13,33 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .discover import IGNORE_DIRS, RepoLayout
 from .models import Finding, MutantOutcome
+
+# Cross-platform minimal environment variable allowlist (matched case-insensitively).
+DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    # Common POSIX / cross-platform
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "TZ", "TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR", "CI",
+    # Python runtime
+    "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
+    "UV_CACHE_DIR", "PYTHONUTF8", "PYTHONIOENCODING",
+    # Node / JS runtime
+    "NODE_PATH", "NODE_OPTIONS", "NVM_DIR", "NPM_CONFIG_CACHE", "PNPM_HOME", "VOLTA_HOME",
+    # Windows system essentials
+    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "PROGRAMDATA",
+    "OS", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS", "SYSTEMDRIVE",
+    # macOS / Linux runtime
+    "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "SHELL",
+    "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH",
+})
+
+MAX_SINGLE_COPY_BYTES = 50 * 1024 * 1024  # 50 MB per-file copy cap
+SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
 
 
 @dataclass(frozen=True)
@@ -36,8 +60,11 @@ def run_micro_mutations(
     custom_cmd: str | None = None,
     max_mutants: int = 20,
     start_seq: int = 1,
-) -> tuple[list[MutantOutcome], list[Finding]]:
-    """在工作副本改写目标源文件并运行测试；测试副作用仍可触及共享资源。"""
+    extra_env_names: list[str] | None = None,
+    no_share: bool = False,
+    copy_dotenv: bool = False,
+) -> tuple[list[MutantOutcome], list[Finding], dict[str, Any]]:
+    """在工作副本改写目标源文件并运行测试；工作副本非安全隔离环境，仅对可信项目运行。"""
     root = layout.root
     sources = target_files if target_files else (layout.py_sources + layout.ts_sources)
     if changed_lines is not None and not target_files:
@@ -55,8 +82,17 @@ def run_micro_mutations(
             break
 
     candidates = candidates[:max_mutants]
+    meta: dict[str, Any] = {
+        "working_copy_isolated": False,
+        "no_share": no_share,
+        "copy_dotenv": copy_dotenv,
+        "passed_env_names": [],
+        "shared_dirs": [],
+        "skipped_paths": [],
+        "dotenv_skipped": [],
+    }
     if not candidates:
-        return [], []
+        return [], [], meta
 
     cmd = _resolve_test_command(layout, test_files, custom_cmd)
     if not cmd:
@@ -74,8 +110,12 @@ def run_micro_mutations(
     seq = start_seq
 
     try:
-        created_junctions = _copy_repo_to_sandbox(root, sandbox_work)
-        env = _build_sandbox_env(sandbox_tmp)
+        created_junctions, copy_meta = _copy_repo_to_sandbox(
+            root, sandbox_work, no_share=no_share, copy_dotenv=copy_dotenv
+        )
+        meta.update(copy_meta)
+        env, passed_env_names = _build_sandbox_env(sandbox_tmp, extra_env_names=extra_env_names)
+        meta["passed_env_names"] = passed_env_names
 
         # 1. Baseline check on unmutated code
         t0 = time.perf_counter()
@@ -92,7 +132,10 @@ def run_micro_mutations(
         base_sec = time.perf_counter() - t0
         if base_proc.returncode != 0:
             out_tail = (base_proc.stdout + "\n" + base_proc.stderr).strip()[-400:]
-            raise RuntimeError(f"基线测试在未注入变异前已失败（exit={base_proc.returncode}），无法执行变异审计：\n{out_tail}")
+            raise RuntimeError(
+                f"基线测试在未注入变异前已失败（exit={base_proc.returncode}），无法执行变异审计"
+                f"（提示：默认仅透传必需环境变量且不复制 .env*，若测试依赖特定环境变量请使用 --env NAME 放行，或使用 --copy-dotenv）：\n{out_tail}"
+            )
 
         per_timeout = max(5.0, base_sec * 4.0)
 
@@ -173,7 +216,7 @@ def run_micro_mutations(
             except OSError:
                 pass
 
-    return outcomes, findings
+    return outcomes, findings, meta
 
 
 def _safe_cleanup_sandbox(run_sandbox: Path, junctions: list[Path]) -> None:
@@ -196,45 +239,95 @@ def _safe_cleanup_sandbox(run_sandbox: Path, junctions: list[Path]) -> None:
         shutil.rmtree(run_sandbox, onerror=_on_rm_error)
 
 
-def _copy_repo_to_sandbox(src_root: Path, dst_root: Path) -> list[Path]:
+def _is_dotenv_file(name: str) -> bool:
+    return name == ".env" or name.startswith(".env.")
+
+
+def _copy_repo_to_sandbox(
+    src_root: Path,
+    dst_root: Path,
+    no_share: bool = False,
+    copy_dotenv: bool = False,
+) -> tuple[list[Path], dict[str, Any]]:
     src_resolved = src_root.resolve()
-    root_only_junction_dirs = {"data", "uploads", "public", "assets", ".cache", ".turbo"}
     junctions: list[Path] = []
+    shared_dirs: list[str] = []
+    skipped_paths: list[str] = []
+    dotenv_skipped: list[str] = []
 
     def _copy_function(src: str, dst: str) -> None:
-        # Hardlink files > 1 MB on same volume for instant zero-copy sandboxing;
-        # mutated target files are explicitly unlinked before rewrite below.
+        # Never hardlink files: always copy so in-place writes in tests cannot mutate original repo.
         try:
-            if os.path.getsize(src) > 1_048_576:
-                os.link(src, dst)
+            if os.path.getsize(src) > MAX_SINGLE_COPY_BYTES:
+                rel = Path(src).resolve().relative_to(src_resolved).as_posix()
+                skipped_paths.append(f"{rel} (>50MB)")
                 return
         except OSError:
             pass
         shutil.copy2(src, dst)
 
     def _ignore(cur_dir: str, names: list[str]) -> set[str]:
-        ignored = {n for n in names if n in IGNORE_DIRS or n.startswith(".mrc")}
-        if Path(cur_dir).resolve() == src_resolved:
-            ignored |= {n for n in names if n in root_only_junction_dirs}
+        cur_path = Path(cur_dir).resolve()
+        ignored: set[str] = set()
+        for n in names:
+            if n.startswith(".mrc"):
+                ignored.add(n)
+                continue
+            if n in IGNORE_DIRS:
+                # When no_share=True, copy node_modules instead of skipping+linking it.
+                if no_share and cur_path == src_resolved and n == "node_modules":
+                    continue
+                ignored.add(n)
+                continue
+            if not copy_dotenv and _is_dotenv_file(n) and (cur_path / n).is_file():
+                rel = (cur_path / n).relative_to(src_resolved).as_posix()
+                dotenv_skipped.append(rel)
+                ignored.add(n)
+                continue
+            if not no_share and cur_path == src_resolved and n in SHARED_CACHE_DIRS:
+                ignored.add(n)
         return ignored
 
     shutil.copytree(src_root, dst_root, ignore=_ignore, copy_function=_copy_function)
-    for link_dir_name in ("node_modules", *sorted(root_only_junction_dirs)):
-        d_src = src_root / link_dir_name
-        d_dst = dst_root / link_dir_name
-        if d_src.is_dir() and not d_dst.exists():
-            if os.name == "nt":
-                proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(d_dst), str(d_src)], capture_output=True)
-                if proc.returncode == 0:
+
+    if not no_share:
+        for link_dir_name in SHARED_CACHE_DIRS:
+            d_src = src_root / link_dir_name
+            d_dst = dst_root / link_dir_name
+            if d_src.is_dir() and not d_dst.exists():
+                if os.name == "nt":
+                    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(d_dst), str(d_src)], capture_output=True)
+                    if proc.returncode == 0:
+                        junctions.append(d_dst)
+                        shared_dirs.append(link_dir_name)
+                else:
+                    os.symlink(d_src, d_dst, target_is_directory=True)
                     junctions.append(d_dst)
-            else:
-                os.symlink(d_src, d_dst, target_is_directory=True)
-                junctions.append(d_dst)
-    return junctions
+                    shared_dirs.append(link_dir_name)
+
+    copy_meta = {
+        "shared_dirs": sorted(shared_dirs),
+        "skipped_paths": sorted(skipped_paths),
+        "dotenv_skipped": sorted(dotenv_skipped),
+    }
+    return junctions, copy_meta
 
 
-def _build_sandbox_env(sandbox_tmp: Path) -> dict[str, str]:
-    env = os.environ.copy()
+def _build_sandbox_env(
+    sandbox_tmp: Path,
+    extra_env_names: list[str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+    allow_upper = set(DEFAULT_ENV_ALLOWLIST)
+    for name in extra_env_names or []:
+        cleaned = name.strip()
+        if cleaned:
+            allow_upper.add(cleaned.upper())
+
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k.upper() in allow_upper:
+            env[k] = v
+
     tmp_str = str(sandbox_tmp.resolve())
     env["TMP"] = tmp_str
     env["TEMP"] = tmp_str
@@ -244,7 +337,8 @@ def _build_sandbox_env(sandbox_tmp: Path) -> dict[str, str]:
     cache_dir = (sandbox_tmp / "pytest_cache").resolve().as_posix()
     existing_opts = env.get("PYTEST_ADDOPTS", "")
     env["PYTEST_ADDOPTS"] = f'{existing_opts} -o "cache_dir={cache_dir}"'.strip()
-    return env
+    passed_names = sorted(env.keys(), key=str.upper)
+    return env, passed_names
 
 
 def _purge_pyc_for(py_file: Path) -> None:

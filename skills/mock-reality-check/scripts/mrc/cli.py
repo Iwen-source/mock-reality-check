@@ -42,14 +42,17 @@ def main(argv: list[str] | None = None) -> int:
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="mrc.py",
-        description="mock-reality-check: Deterministic Mock-Contract Drift & Micro-Mutation Test Auditor",
+        description=(
+            "mock-reality-check: Static Mock-Contract Drift (deterministic) & "
+            "Working-Copy Micro-Mutation Auditor (non-isolated; run only on trusted repos)"
+        ),
     )
     sub = p.add_subparsers(dest="command", required=True)
 
     for cmd_name, help_text in (
         ("scan", "Static AST audit for hallucinated mocks, schema drift, and hollow assertions (MRC001-MRC006)"),
-        ("mutate", "Isolated sandbox micro-mutation audit to expose fake green tests (MRC007)"),
-        ("verify", "Full verification gate: run both static AST contract scan and micro-mutation audit"),
+        ("mutate", "Working-copy (non-isolated) micro-mutation audit on trusted repos to expose fake green tests (MRC007)"),
+        ("verify", "Run both static AST contract scan and working-copy (non-isolated) micro-mutation audit on trusted repos"),
     ):
         sp = sub.add_parser(cmd_name, help=help_text)
         sp.add_argument("repo", help="Path to target repository")
@@ -62,6 +65,23 @@ def _build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--tests", nargs="*", help="Specific test file(s) relative to repo to execute")
             sp.add_argument("--cmd", help="Custom test command string (auto-detected if omitted)")
             sp.add_argument("--max-mutants", type=int, default=20, help="Maximum mutants to run (default: 20)")
+            sp.add_argument(
+                "--env",
+                action="append",
+                default=[],
+                metavar="NAME",
+                help="Allowlist an extra environment variable name to pass to test subprocesses (repeatable; values are never logged)",
+            )
+            sp.add_argument(
+                "--no-share",
+                action="store_true",
+                help="Copy node_modules/.cache/.turbo instead of linking them (prevents any shared-directory writeback)",
+            )
+            sp.add_argument(
+                "--copy-dotenv",
+                action="store_true",
+                help="Include .env / .env.* files in the working copy (excluded by default; use only on trusted repos)",
+            )
 
     ep = sub.add_parser("explain", help="Explain a specific rule ID (MRC001..MRC007) or finding ID (F-001)")
     ep.add_argument("repo", nargs="?", default=".", help="Path to target repository")
@@ -108,11 +128,12 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         blindspots.extend(_detect_blindspots(layout))
 
     mutants = []
+    mutation_meta: dict[str, object] = {}
     if args.command in ("mutate", "verify"):
         target_paths = [_resolve_rel_file(repo_root, t) for t in args.target] if getattr(args, "target", None) else None
         test_paths = [_resolve_rel_file(repo_root, t) for t in args.tests] if getattr(args, "tests", None) else None
         sandbox_dir = out_dir.parent / ".sandbox"
-        mutants, mut_findings = run_micro_mutations(
+        mutants, mut_findings, mutation_meta = run_micro_mutations(
             layout=layout,
             sandbox_root=sandbox_dir,
             target_files=target_paths,
@@ -121,6 +142,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             custom_cmd=getattr(args, "cmd", None),
             max_mutants=getattr(args, "max_mutants", 20),
             start_seq=len(findings) + 1,
+            extra_env_names=getattr(args, "env", None),
+            no_share=bool(getattr(args, "no_share", False)),
+            copy_dotenv=bool(getattr(args, "copy_dotenv", False)),
         )
         findings.extend(mut_findings)
 
@@ -139,6 +163,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         findings=findings,
         mutants=mutants,
         blindspots=blindspots,
+        mutation_meta=mutation_meta,
     )
     md_path, json_path = write_reports(summary, out_dir)
 

@@ -111,6 +111,7 @@ class AuditSummary:
     findings: list[Finding] = field(default_factory=list)
     mutants: list[MutantOutcome] = field(default_factory=list)
     blindspots: list[str] = field(default_factory=list)
+    mutation_meta: dict[str, Any] = field(default_factory=dict)
 
     @property
     def mutation_score(self) -> float | None:

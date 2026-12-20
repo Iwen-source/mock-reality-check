@@ -47,7 +47,7 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
     "MRC007": {
         "name": "SURVIVING_MUTANT（存活变异体 / 假绿灯测试）",
         "severity": "HIGH",
-        "summary": "在隔离沙盒中故意篡改业务代码的条件分支、算术运算符或返回值后，测试套件依然 100% 通过，证明测试未能覆盖或有效校验该逻辑。",
+        "summary": "在工作副本（非安全隔离环境）中故意篡改业务代码的条件分支、算术运算符或返回值后，所选测试命令仍返回 0，提示测试可能未覆盖或未有效校验该逻辑。",
         "remediation": "针对存活变异体所在的分支与返回值补充反向用例和精确值断言，复跑 `mutate` 直至该变异体被 KILLED。",
     },
 }
@@ -77,6 +77,7 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
         },
         "findings": [f.to_dict() for f in summary.findings],
         "mutants": [m.to_dict() for m in summary.mutants],
+        "mutation_meta": summary.mutation_meta,
         "blindspots": summary.blindspots,
     }
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -101,7 +102,24 @@ def render_markdown(summary: AuditSummary) -> str:
         killed = sum(1 for m in summary.mutants if m.status in ("KILLED", "TIMEOUT"))
         survived = sum(1 for m in summary.mutants if m.status == "SURVIVED")
         score_pct = f"{(summary.mutation_score or 0.0) * 100:.1f}%"
-        lines.append(f"- 沙盒微变异击杀率：`{score_pct}`（击杀 `{killed}` / 存活 `{survived}` / 总计 `{len(summary.mutants)}`）")
+        lines.append(f"- 工作副本微变异击杀率：`{score_pct}`（击杀 `{killed}` / 存活 `{survived}` / 总计 `{len(summary.mutants)}`）")
+    if summary.mutation_meta:
+        lines.append("")
+        lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。")
+        passed_envs = summary.mutation_meta.get("passed_env_names") or []
+        if passed_envs:
+            lines.append(f"- 透传环境变量名（仅名称，不含值）：`{', '.join(passed_envs)}`")
+        shared_dirs = summary.mutation_meta.get("shared_dirs") or []
+        if shared_dirs:
+            lines.append(f"- 链接共享目录（测试写入会落回原仓库，可用 `--no-share` 禁用）：`{', '.join(shared_dirs)}`")
+        dotenv_skipped = summary.mutation_meta.get("dotenv_skipped") or []
+        if dotenv_skipped:
+            lines.append(f"- 默认排除的 `.env*` 文件：`{', '.join(dotenv_skipped)}`")
+        elif summary.mutation_meta.get("copy_dotenv"):
+            lines.append("- 注意：已启用 `--copy-dotenv`，`.env*` 文件已复制到工作副本中。")
+        skipped_paths = summary.mutation_meta.get("skipped_paths") or []
+        if skipped_paths:
+            lines.append(f"- 超出单文件复制阈值而跳过的文件：`{', '.join(skipped_paths)}`")
 
     lines.extend(["", "## 2. 问题清单", ""])
     if not summary.findings:
