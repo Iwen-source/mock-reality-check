@@ -105,7 +105,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     indexed_funcs = 0
     indexed_schemas = 0
     checked_mocks = 0
+    resolved_mocks = 0
     checked_tests = 0
+    unknown_counts: dict[str, int] = {
+        "parse_failed_files": 0,
+        "unknown_payloads": 0,
+        "unresolved_targets": 0,
+        "skipped_conftest_files": 0,
+        "ts_unresolved_mocks": 0,
+    }
 
     if args.command in ("scan", "verify"):
         py_idx = index_python_sources(repo_root, layout.py_sources)
@@ -122,7 +130,23 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             start_seq=len(py_res.findings) + 1,
         )
         checked_mocks = py_res.checked_mocks + ts_res.checked_mocks
+        resolved_mocks = py_res.resolved_mocks + ts_res.resolved_mocks
         checked_tests = py_res.checked_tests + ts_res.checked_tests
+        parse_failed = py_idx.parse_failed_files + py_res.parse_failed_files
+        unknown_counts["parse_failed_files"] = len(parse_failed)
+        unknown_counts["unknown_payloads"] = py_res.unknown_payloads + ts_res.unknown_payloads
+        unknown_counts["unresolved_targets"] = py_res.unresolved_targets
+        unknown_counts["skipped_conftest_files"] = len(layout.py_conftests)
+        unknown_counts["ts_unresolved_mocks"] = ts_res.ts_unresolved_mocks
+        if parse_failed:
+            blindspots.append(
+                f"以下 {len(parse_failed)} 个 Python 文件因语法错误未能解析（不在审计覆盖内）：`{', '.join(parse_failed[:10])}`"
+            )
+        if layout.py_conftests:
+            rel_conftests = [p.resolve().relative_to(repo_root).as_posix() for p in layout.py_conftests]
+            blindspots.append(
+                f"发现 {len(rel_conftests)} 个 `conftest.py`（`{', '.join(rel_conftests[:10])}`），当前未作为测试文件审计。"
+            )
         findings.extend(py_res.findings)
         findings.extend(ts_res.findings)
         blindspots.extend(_detect_blindspots(layout))
@@ -164,7 +188,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         indexed_functions=indexed_funcs,
         indexed_schemas=indexed_schemas,
         checked_mocks=checked_mocks,
+        resolved_mocks=resolved_mocks,
         checked_tests=checked_tests,
+        unknown_counts=unknown_counts,
         findings=findings,
         mutants=mutants,
         blindspots=blindspots,

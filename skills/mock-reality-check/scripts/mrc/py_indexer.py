@@ -39,6 +39,7 @@ class PyRepoIndex:
     classes: dict[str, set[str]] = field(default_factory=dict)  # qualified_class -> {method_names}
     module_symbols: dict[str, dict[str, str]] = field(default_factory=dict)  # mod -> {symbol_name -> target_qname}
     known_modules: set[str] = field(default_factory=set)
+    parse_failed_files: list[str] = field(default_factory=list)
 
 
 def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
@@ -50,6 +51,8 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
             src = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(path))
         except SyntaxError:
+            rel_err = path.resolve().relative_to(root.resolve()).as_posix()
+            idx.parse_failed_files.append(rel_err)
             continue
         rel = path.resolve().relative_to(root.resolve()).as_posix()
         mod_names = py_module_names(root, path)

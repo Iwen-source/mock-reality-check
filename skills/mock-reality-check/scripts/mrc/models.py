@@ -111,10 +111,16 @@ class AuditSummary:
     indexed_schemas: int
     checked_mocks: int
     checked_tests: int
+    resolved_mocks: int = 0
+    unknown_counts: dict[str, int] = field(default_factory=dict)
     findings: list[Finding] = field(default_factory=list)
     mutants: list[MutantOutcome] = field(default_factory=list)
     blindspots: list[str] = field(default_factory=list)
     mutation_meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def total_unknowns(self) -> int:
+        return sum(v for v in self.unknown_counts.values() if isinstance(v, int) and v > 0)
 
     @property
     def mutation_counts(self) -> dict[str, int]:

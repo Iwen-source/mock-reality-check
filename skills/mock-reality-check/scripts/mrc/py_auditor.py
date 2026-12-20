@@ -61,7 +61,11 @@ class BoundMock:
 @dataclass
 class PyAuditResult:
     checked_mocks: int = 0
+    resolved_mocks: int = 0
     checked_tests: int = 0
+    parse_failed_files: list[str] = field(default_factory=list)
+    unknown_payloads: int = 0
+    unresolved_targets: int = 0
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -115,6 +119,7 @@ def audit_python_tests(
             src = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(path))
         except SyntaxError:
+            result.parse_failed_files.append(rel)
             continue
 
         imports = _collect_file_imports(tree)
@@ -238,6 +243,11 @@ def _audit_single_test(
                 fix_hint="在 `patch(...)` 中显式添加 `autospec=True`。",
             )
 
+        if fspec or is_cls:
+            result.resolved_mocks += 1
+        else:
+            result.unresolved_targets += 1
+
         bm = BoundMock(
             var_name=var_name or "",
             target_path=target_path,
@@ -253,7 +263,7 @@ def _audit_single_test(
 
         # Check inline `return_value=...` or `side_effect=[...]` in patch(...) call
         if fspec:
-            _check_inline_patch_kwargs(call_node, fspec, rel_file, test_label, index, add_finding)
+            _check_inline_patch_kwargs(call_node, fspec, rel_file, test_label, index, result, add_finding)
         return bm
 
     # 1. Inspect `@patch(...)` decorators (bind bottom-up to non-self parameters)
@@ -317,6 +327,7 @@ def _audit_single_test(
                             child.lineno,
                             test_label,
                             index,
+                            result,
                             add_finding,
                         )
                 # Track alias `mock_inst = mock_cls.return_value`
@@ -336,7 +347,7 @@ def _audit_single_test(
                     # e.g. `monkeypatch.setattr(svc, "get_user", lambda uid: {"bad": 1})`
                     if isinstance(val_expr, ast.Lambda):
                         payload = _ast_to_payload(val_expr.body)
-                        _emit_payload_issues(bm.func_spec, payload, rel_file, child.lineno, test_label, index, add_finding)
+                        _emit_payload_issues(bm.func_spec, payload, rel_file, child.lineno, test_label, index, result, add_finding)
                 continue
 
             if _is_pytest_raises(child):
@@ -596,11 +607,12 @@ def _check_inline_patch_kwargs(
     rel_file: str,
     test_label: str,
     index: PyRepoIndex,
+    result: PyAuditResult,
     add_finding,
 ) -> None:
     for kw in call.keywords:
         if kw.arg in ("return_value", "side_effect"):
-            _validate_assigned_payload(kw.arg, kw.value, fspec, rel_file, call.lineno, test_label, index, add_finding)
+            _validate_assigned_payload(kw.arg, kw.value, fspec, rel_file, call.lineno, test_label, index, result, add_finding)
 
 
 def _resolve_mock_attr_func(expr: ast.expr, mocks: dict[str, BoundMock], index: PyRepoIndex) -> FuncSpec | None:
@@ -631,21 +643,23 @@ def _validate_assigned_payload(
     line: int,
     test_label: str,
     index: PyRepoIndex,
+    result: PyAuditResult,
     add_finding,
 ) -> None:
     if attr_kind == "side_effect":
         # Only check list/tuple of return values (ignore Exception classes/instances or callables)
         if not isinstance(val_expr, (ast.List, ast.Tuple)):
+            result.unknown_payloads += 1
             return
         for elt in val_expr.elts:
             if _looks_like_exception(elt):
                 continue
             payload = _ast_to_payload(elt)
-            _emit_payload_issues(fspec, payload, rel_file, line, test_label, index, add_finding)
+            _emit_payload_issues(fspec, payload, rel_file, line, test_label, index, result, add_finding)
         return
 
     payload = _ast_to_payload(val_expr)
-    _emit_payload_issues(fspec, payload, rel_file, line, test_label, index, add_finding)
+    _emit_payload_issues(fspec, payload, rel_file, line, test_label, index, result, add_finding)
 
 
 def _emit_payload_issues(
@@ -655,8 +669,12 @@ def _emit_payload_issues(
     line: int,
     test_label: str,
     index: PyRepoIndex,
+    result: PyAuditResult,
     add_finding,
 ) -> None:
+    if payload.kind == "unknown":
+        result.unknown_payloads += 1
+        return
     issues = check_payload_against_func(fspec, payload, index.schemas)
     for certainty, msg in issues:
         add_finding(

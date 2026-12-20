@@ -69,7 +69,11 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "indexed_functions": summary.indexed_functions,
             "indexed_schemas": summary.indexed_schemas,
             "checked_mocks": summary.checked_mocks,
+            "resolved_mocks": summary.resolved_mocks,
+            "checked_mocks_definition": "attempted mock/patch/spy/mockValue sites across Python and TS; resolved_mocks counts sites whose target contract was resolved",
             "checked_tests": summary.checked_tests,
+            "total_unknowns": summary.total_unknowns,
+            "unknown_counts": summary.unknown_counts,
             "total_findings": len(summary.findings),
             "high_findings": sum(1 for f in summary.findings if f.severity == "HIGH"),
             "med_findings": sum(1 for f in summary.findings if f.severity == "MED"),
@@ -103,7 +107,7 @@ def render_markdown(summary: AuditSummary) -> str:
         "",
         f"- 仓库路径：`{summary.repo}`",
         f"- 索引业务源文件：`{summary.scanned_source_files}`（提取函数/方法 `{summary.indexed_functions}` 个，结构化契约 `{summary.indexed_schemas}` 个）",
-        f"- 审计测试文件：`{summary.scanned_test_files}`（检查测试用例 `{summary.checked_tests}` 个，Mock 站点 `{summary.checked_mocks}` 处）",
+        f"- 审计测试文件：`{summary.scanned_test_files}`（检查测试用例 `{summary.checked_tests}` 个，尝试检查 Mock 站点 `{summary.checked_mocks}` 处 / 成功解析契约 `{summary.resolved_mocks}` 处，未解析/未知项 `{summary.total_unknowns}` 处）",
         f"- 检出问题总数：`{len(summary.findings)}`（HIGH: `{high_cnt}`，MED: `{med_cnt}`）",
     ]
     if summary.mutants:
@@ -139,7 +143,11 @@ def render_markdown(summary: AuditSummary) -> str:
 
     lines.extend(["", "## 2. 问题清单", ""])
     if not summary.findings:
-        lines.append("未检出幻觉 Mock、契约漂移或假测试问题。")
+        lines.append(
+            f"在已检查的 `{summary.checked_tests}` 个测试用例、`{summary.checked_mocks}` 处 Mock"
+            f"（成功解析契约 `{summary.resolved_mocks}` 处）中，未检出命中当前规则的问题；"
+            f"另有 `{summary.total_unknowns}` 处未解析/未知项不在本次结论覆盖范围内（详见盲区章节）。"
+        )
     else:
         for f in summary.findings:
             cert_tag = "" if f.certainty == "DEFINITE" else " `[可能]`"
@@ -171,8 +179,20 @@ def render_markdown(summary: AuditSummary) -> str:
                     lines.append("```")
                 lines.append("")
 
-    if summary.blindspots:
-        lines.extend(["## 4. 静态盲区声明", ""])
+    if summary.blindspots or summary.total_unknowns > 0:
+        lines.extend(["## 4. 静态盲区与未解析统计", ""])
+        if summary.total_unknowns > 0:
+            unk_labels = {
+                "parse_failed_files": "语法错误跳过的文件数",
+                "unknown_payloads": "动态/未知 Mock 返回载荷数",
+                "unresolved_targets": "Python 未解析目标的 Patch 数（含外部模块或未索引符号）",
+                "skipped_conftest_files": "跳过未审的 conftest.py 文件数",
+                "ts_unresolved_mocks": "TS/JS 未解析目标的 Mock/Spy 数",
+            }
+            for key, label in unk_labels.items():
+                val = summary.unknown_counts.get(key, 0)
+                if val > 0:
+                    lines.append(f"- {label}：`{val}`")
         for b in summary.blindspots:
             lines.append(f"- {b}")
         lines.append("")

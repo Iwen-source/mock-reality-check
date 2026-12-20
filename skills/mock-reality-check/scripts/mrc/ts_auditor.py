@@ -40,7 +40,10 @@ TEST_BLOCK_RE = re.compile(r"\b(?:it|test)(?:\.(?:only|skip|concurrent|each\([^)
 @dataclass
 class TsAuditResult:
     checked_mocks: int = 0
+    resolved_mocks: int = 0
     checked_tests: int = 0
+    unknown_payloads: int = 0
+    ts_unresolved_mocks: int = 0
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -202,6 +205,7 @@ def audit_ts_tests(
                 )
                 continue
             mocked_modules.add(mkey)
+            result.resolved_mocks += 1
             paren_open = clean.find("(", m.start())
             call_body, _ = extract_balanced(clean, paren_open, "(", ")")
             if call_body:
@@ -243,8 +247,8 @@ def audit_ts_tests(
             for m_spy in SPY_ON_RE.finditer(tbody):
                 obj_name, method_name = m_spy.group(1), m_spy.group(2)
                 sline = body_base_line + tbody.count("\n", 0, m_spy.start())
+                result.checked_mocks += 1
                 if obj_name in ns_map:
-                    result.checked_mocks += 1
                     mkey = ns_map[obj_name]
                     real_exports = index.module_exports.get(mkey, set())
                     if real_exports and "*" not in real_exports and method_name not in real_exports:
@@ -262,11 +266,16 @@ def audit_ts_tests(
                         continue
                     fspec = index.functions.get(f"{mkey}::{method_name}")
                     if fspec:
+                        result.resolved_mocks += 1
                         spy_vars[f"{obj_name}.{method_name}"] = fspec
                         prefix_line = tbody[: m_spy.start()].splitlines()[-1] if tbody[: m_spy.start()] else ""
                         m_assign = re.search(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$", prefix_line)
                         if m_assign:
                             spy_vars[m_assign.group(1)] = fspec
+                    else:
+                        result.ts_unresolved_mocks += 1
+                else:
+                    result.ts_unresolved_mocks += 1
 
             # Direct `mockFn.mockResolvedValue(...)`
             for m_mv in MOCK_VALUE_CALL_RE.finditer(tbody):
@@ -275,22 +284,28 @@ def audit_ts_tests(
                 fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
                 paren_idx = m_mv.end() - 1
                 arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+                result.checked_mocks += 1
                 if fspec and arg_str is not None:
-                    result.checked_mocks += 1
+                    result.resolved_mocks += 1
                     pval = parse_js_literal(arg_str.strip(), mline, obj_factories)
-                    for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
-                        add_finding(
-                            "MRC002",
-                            "HIGH",
-                            certainty,
-                            rel,
-                            mline,
-                            test_name,
-                            f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
-                            msg,
-                            target_ref=f"{fspec.file}:{fspec.line}",
-                            fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约补齐或修正 Mock 字段。",
-                        )
+                    if pval.kind == "unknown":
+                        result.unknown_payloads += 1
+                    else:
+                        for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
+                            add_finding(
+                                "MRC002",
+                                "HIGH",
+                                certainty,
+                                rel,
+                                mline,
+                                test_name,
+                                f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
+                                msg,
+                                target_ref=f"{fspec.file}:{fspec.line}",
+                                fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约补齐或修正 Mock 字段。",
+                            )
+                else:
+                    result.ts_unresolved_mocks += 1
 
             # `vi.mocked(fn).mockResolvedValue(...)`
             for m_vm in re.finditer(
@@ -302,22 +317,28 @@ def audit_ts_tests(
                 fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
                 paren_idx = m_vm.end() - 1
                 arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+                result.checked_mocks += 1
                 if fspec and arg_str is not None:
-                    result.checked_mocks += 1
+                    result.resolved_mocks += 1
                     pval = parse_js_literal(arg_str.strip(), mline, obj_factories)
-                    for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
-                        add_finding(
-                            "MRC002",
-                            "HIGH",
-                            certainty,
-                            rel,
-                            mline,
-                            test_name,
-                            f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
-                            msg,
-                            target_ref=f"{fspec.file}:{fspec.line}",
-                            fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约修正 Mock 字段。",
-                        )
+                    if pval.kind == "unknown":
+                        result.unknown_payloads += 1
+                    else:
+                        for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
+                            add_finding(
+                                "MRC002",
+                                "HIGH",
+                                certainty,
+                                rel,
+                                mline,
+                                test_name,
+                                f"Mock 返回值与 TS 契约漂移：`{fspec.name}`",
+                                msg,
+                                target_ref=f"{fspec.file}:{fspec.line}",
+                                fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约修正 Mock 字段。",
+                            )
+                else:
+                    result.ts_unresolved_mocks += 1
 
             # Check `expect(...).toHaveBeenCalledWith(...)` using balanced parentheses
             _audit_ts_expectations_and_calls(

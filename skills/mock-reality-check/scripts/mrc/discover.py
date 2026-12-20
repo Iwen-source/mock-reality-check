@@ -36,6 +36,7 @@ class RepoLayout:
     root: Path
     py_sources: list[Path] = field(default_factory=list)
     py_tests: list[Path] = field(default_factory=list)
+    py_conftests: list[Path] = field(default_factory=list)
     ts_sources: list[Path] = field(default_factory=list)
     ts_tests: list[Path] = field(default_factory=list)
 
@@ -76,6 +77,7 @@ def discover_repo(root: Path) -> RepoLayout:
             continue
         name = path.name
         if name == "conftest.py":
+            layout.py_conftests.append(path)
             continue
         if name.endswith(".py"):
             if is_py_test(rel.parts, name):
