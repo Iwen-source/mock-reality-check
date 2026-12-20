@@ -63,10 +63,33 @@ class PyAuditResult:
     checked_mocks: int = 0
     resolved_mocks: int = 0
     checked_tests: int = 0
+    audited_conftest_files: int = 0
     parse_failed_files: list[str] = field(default_factory=list)
     unknown_payloads: int = 0
     unresolved_targets: int = 0
     findings: list[Finding] = field(default_factory=list)
+
+
+KNOWN_PYTEST_FIXTURES: frozenset[str] = frozenset({
+    "tmp_path",
+    "tmp_path_factory",
+    "tmpdir",
+    "tmpdir_factory",
+    "monkeypatch",
+    "capsys",
+    "capfd",
+    "capsysbinary",
+    "capfdbinary",
+    "caplog",
+    "request",
+    "mocker",
+    "pytestconfig",
+    "recwarn",
+    "doctest_namespace",
+    "cache",
+    "record_property",
+    "record_testsuite_property",
+})
 
 
 def audit_python_tests(
@@ -74,6 +97,7 @@ def audit_python_tests(
     test_files: list[Path],
     index: PyRepoIndex,
     changed_lines: dict[str, set[int]] | None = None,
+    conftest_files: list[Path] | None = None,
 ) -> PyAuditResult:
     result = PyAuditResult()
     seq = 1
@@ -123,13 +147,79 @@ def audit_python_tests(
             continue
 
         imports = _collect_file_imports(tree)
+        local_defs = _collect_local_func_defs(tree)
+        file_fixtures = _collect_fixture_names(tree)
         py_assert_helpers = _collect_py_assertion_helpers(tree)
         for test_node, cls_name in _iter_test_functions(tree):
             test_label = f"{cls_name}.{test_node.name}" if cls_name else test_node.name
             result.checked_tests += 1
-            _audit_single_test(test_node, test_label, rel, imports, py_assert_helpers, index, result, add_finding)
+            _audit_single_test(
+                test_node,
+                test_label,
+                rel,
+                imports,
+                local_defs,
+                file_fixtures,
+                py_assert_helpers,
+                index,
+                result,
+                add_finding,
+                check_assertions=True,
+            )
+
+    # P1-01: Audit conftest.py files for mock configuration (skip assertion-hollowness rules)
+    for cf_path in conftest_files or []:
+        rel = cf_path.resolve().relative_to(root.resolve()).as_posix()
+        if changed_lines is not None and rel not in changed_lines:
+            continue
+        try:
+            src = cf_path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=str(cf_path))
+        except SyntaxError:
+            result.parse_failed_files.append(rel)
+            continue
+        result.audited_conftest_files += 1
+        imports = _collect_file_imports(tree)
+        local_defs = _collect_local_func_defs(tree)
+        file_fixtures = _collect_fixture_names(tree)
+        for fn_node in tree.body:
+            if isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _audit_single_test(
+                    fn_node,
+                    f"conftest:{fn_node.name}",
+                    rel,
+                    imports,
+                    local_defs,
+                    file_fixtures,
+                    set(),
+                    index,
+                    result,
+                    add_finding,
+                    check_assertions=False,
+                )
 
     return result
+
+
+def _collect_local_func_defs(tree: ast.Module) -> set[str]:
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
+def _collect_fixture_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                dname = _expr_dotted_name(target) or ""
+                if dname.endswith("fixture"):
+                    names.add(node.name)
+                    break
+    return names
 
 
 def _collect_file_imports(tree: ast.Module) -> dict[str, str]:
@@ -195,10 +285,13 @@ def _audit_single_test(
     test_label: str,
     rel_file: str,
     imports: dict[str, str],
+    local_defs: set[str],
+    file_fixtures: set[str],
     py_assert_helpers: set[str],
     index: PyRepoIndex,
     result: PyAuditResult,
     add_finding,
+    check_assertions: bool = True,
 ) -> None:
     mocks: dict[str, BoundMock] = {}
 
@@ -215,15 +308,18 @@ def _audit_single_test(
 
         if is_internal and not exists:
             mod_part, _, attr_part = target_path.rpartition(".")
+            has_create = _call_has_create_true(call_node)
+            certainty = "POSSIBLE" if has_create else "DEFINITE"
+            create_note = "（检测到 `create=True` 显式创建属性，请确认目标符号本应存在）" if has_create else ""
             add_finding(
                 "MRC001",
                 "HIGH",
-                "DEFINITE",
+                certainty,
                 rel_file,
                 line,
                 test_label,
                 f"幽灵 Patch 目标：`{target_path}` 不存在",
-                f"模块 `{mod_part}` 中既未定义也未导入符号 `{attr_part}`，Mock 命中了不存在的幻觉符号或已重构的旧路径。",
+                f"模块 `{mod_part}` 中既未定义也未导入符号 `{attr_part}`，Mock 命中了不存在的幻觉符号或已重构的旧路径。{create_note}",
                 fix_hint="检查被测模块实际导入的符号名，并添加 `autospec=True` 防止静默伪造属性。",
             )
             return None
@@ -266,17 +362,20 @@ def _audit_single_test(
             _check_inline_patch_kwargs(call_node, fspec, rel_file, test_label, index, result, add_finding)
         return bm
 
-    # 1. Inspect `@patch(...)` decorators (bind bottom-up to non-self parameters)
+    # 1. Inspect `@patch(...)` decorators (bind bottom-up to non-self, non-fixture parameters)
     patch_decorators: list[tuple[str, ast.Call]] = []
     for dec in reversed(node.decorator_list):
         if isinstance(dec, ast.Call):
-            target = _extract_patch_call_target(dec, imports)
+            target = _extract_patch_call_target(dec, imports, local_defs)
             if target:
                 patch_decorators.append((target, dec))
 
-    param_names = [a.arg for a in node.args.args if a.arg not in ("self", "cls")]
+    known_fixtures = KNOWN_PYTEST_FIXTURES | file_fixtures
+    non_self_params = [a.arg for a in node.args.args if a.arg not in ("self", "cls")]
+    non_fixture_params = [p for p in non_self_params if p not in known_fixtures]
+    bind_params = non_fixture_params if len(non_fixture_params) >= len(patch_decorators) else non_self_params
     for idx_d, (target, dec_call) in enumerate(patch_decorators):
-        pname = param_names[idx_d] if idx_d < len(param_names) else None
+        pname = bind_params[idx_d] if idx_d < len(bind_params) else None
         register_patch(pname, target, dec_call, dec_call.lineno)
 
     # 2. Walk statements for `with patch(...) as m:`, `m = mocker.patch(...)`, `monkeypatch.setattr(...)`,
@@ -295,7 +394,7 @@ def _audit_single_test(
         if isinstance(child, (ast.With, ast.AsyncWith)):
             for item in child.items:
                 if isinstance(item.context_expr, ast.Call):
-                    target = _extract_patch_call_target(item.context_expr, imports)
+                    target = _extract_patch_call_target(item.context_expr, imports, local_defs)
                     if target:
                         vname = item.optional_vars.id if isinstance(item.optional_vars, ast.Name) else None
                         register_patch(vname, target, item.context_expr, item.context_expr.lineno)
@@ -305,7 +404,7 @@ def _audit_single_test(
         # Assignment: `m = patch(...)` or `m.return_value = ...` or `m.return_value.foo.return_value = ...`
         elif isinstance(child, ast.Assign):
             if isinstance(child.value, ast.Call):
-                target = _extract_patch_call_target(child.value, imports)
+                target = _extract_patch_call_target(child.value, imports, local_defs)
                 if target:
                     vname = child.targets[0].id if child.targets and isinstance(child.targets[0], ast.Name) else None
                     register_patch(vname, target, child.value, child.value.lineno)
@@ -433,6 +532,9 @@ def _audit_single_test(
             else:
                 real_value_assertions += 1
 
+    if not check_assertions:
+        return
+
     # 3. MRC005: Self-Mocking / Tautological SUT test
     if direct_mock_calls and non_mock_calls == 0:
         add_finding(
@@ -512,23 +614,40 @@ def _audit_single_test(
         )
 
 
-def _extract_patch_call_target(call: ast.Call, imports: dict[str, str]) -> str | None:
+def _extract_patch_call_target(
+    call: ast.Call,
+    imports: dict[str, str],
+    local_defs: set[str] | None = None,
+) -> str | None:
     dotted = _expr_dotted_name(call.func)
     if not dotted:
         return None
+    parts = dotted.split(".")
+    head = parts[0]
+    rest = ".".join(parts[1:])
+
+    # Resolve imported alias (e.g. `from unittest.mock import patch as p` -> `unittest.mock.patch`)
+    if head in imports:
+        resolved = f"{imports[head]}.{rest}" if rest else imports[head]
+    else:
+        # Guard against local `def patch(...)` shadowing unittest.mock.patch
+        if local_defs and head in local_defs:
+            return None
+        resolved = dotted
+
     # `patch("a.b.c")`, `mock.patch("a.b.c")`, `unittest.mock.patch("a.b.c")`, `mocker.patch("a.b.c")`
-    if dotted in ("patch", "mock.patch", "unittest.mock.patch", "mocker.patch"):
+    if resolved in ("patch", "mock.patch", "unittest.mock.patch", "mocker.patch"):
         if call.args and isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str):
             return call.args[0].value
     # `patch.object(mod_or_cls, "attr")`, `mocker.patch.object(mod_or_cls, "attr")`
-    if dotted in ("patch.object", "mock.patch.object", "unittest.mock.patch.object", "mocker.patch.object"):
+    if resolved in ("patch.object", "mock.patch.object", "unittest.mock.patch.object", "mocker.patch.object"):
         if len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) and isinstance(call.args[1].value, str):
             obj_name = _expr_dotted_name(call.args[0])
             if obj_name:
                 root = obj_name.split(".")[0]
                 resolved_root = imports.get(root, root)
-                rest = ".".join(obj_name.split(".")[1:])
-                prefix = f"{resolved_root}.{rest}" if rest else resolved_root
+                obj_rest = ".".join(obj_name.split(".")[1:])
+                prefix = f"{resolved_root}.{obj_rest}" if obj_rest else resolved_root
                 return f"{prefix}.{call.args[1].value}"
     return None
 
@@ -554,13 +673,21 @@ def _extract_monkeypatch_setattr(call: ast.Call, imports: dict[str, str]) -> tup
 
 
 def _is_internal_target(target_path: str, index: PyRepoIndex) -> bool:
-    top = target_path.split(".")[0]
-    if top in EXTERNAL_PREFIXES:
-        return False
     parts = target_path.split(".")
+    # Check repo-known modules/classes FIRST so a repo-local module (e.g. `time.py`) is not skipped by EXTERNAL_PREFIXES
     for i in range(len(parts) - 1, 0, -1):
         prefix = ".".join(parts[:i])
         if prefix in index.known_modules or prefix in index.classes:
+            return True
+    top = parts[0]
+    if top in EXTERNAL_PREFIXES:
+        return False
+    return False
+
+
+def _call_has_create_true(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "create" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
             return True
     return False
 

@@ -63,6 +63,9 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
 
     # Pass 1: Extract classes (schemas & methods) and top-level functions + imports
     raw_imports: list[tuple[list[str], str, str, str]] = []  # (mod_names, local_alias, from_mod, orig_name)
+    raw_class_bases: dict[str, tuple[list[str], list[str]]] = {}  # cls_qname -> (mod_names, [base_expr_str])
+    raw_class_nodes: dict[str, tuple[ast.ClassDef, str, str, list[str]]] = {}
+    short_schema_owners: dict[str, set[str]] = {}
 
     for _path, rel, mod_names, tree in parsed_trees:
         if not mod_names:
@@ -95,10 +98,14 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                     idx.classes.setdefault(f"{m}.{node.name}", set())
                     idx.module_symbols[m][node.name] = cls_qname
 
+                base_exprs = [b_name for b in node.bases if (b_name := _expr_dotted_or_short(b))]
+                raw_class_bases[cls_qname] = (mod_names, base_exprs)
+                raw_class_nodes[cls_qname] = (node, primary_mod, rel, mod_names)
+
                 schema = _try_extract_class_schema(node, primary_mod, rel)
                 if schema:
                     idx.schemas[cls_qname] = schema
-                    idx.schemas.setdefault(node.name, schema)
+                    short_schema_owners.setdefault(node.name, set()).add(cls_qname)
                     for m in mod_names:
                         idx.schemas[f"{m}.{node.name}"] = schema
 
@@ -139,7 +146,80 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                         if orig_method:
                             idx.functions.setdefault(f"{m}.{as_name}.{method_name}", orig_method)
 
+    # Pass 3: Merge inherited schema fields from resolved base classes (supports multi-level inheritance)
+    for _ in range(3):
+        changed_any = False
+        for cls_qname, (mod_names, base_exprs) in raw_class_bases.items():
+            primary_mod = mod_names[-1]
+            resolved_base_schemas: list[SchemaSpec] = []
+            for bexpr in base_exprs:
+                bschema = _resolve_base_schema(bexpr, primary_mod, idx)
+                if bschema is not None:
+                    resolved_base_schemas.append(bschema)
+            if not resolved_base_schemas:
+                continue
+            child_schema = idx.schemas.get(cls_qname)
+            if child_schema is None:
+                node, pmod, rel, mnames = raw_class_nodes[cls_qname]
+                inferred_td = any(bs.access_mode == "dict" for bs in resolved_base_schemas)
+                child_schema = _try_extract_class_schema(
+                    node, pmod, rel, force_model=True, force_typed_dict=inferred_td
+                )
+                if child_schema is None:
+                    continue
+                idx.schemas[cls_qname] = child_schema
+                short_schema_owners.setdefault(node.name, set()).add(cls_qname)
+                for m in mnames:
+                    idx.schemas[f"{m}.{node.name}"] = child_schema
+                changed_any = True
+            merged_fields: dict[str, FieldSpec] = {}
+            for bs in resolved_base_schemas:
+                merged_fields.update(bs.fields)
+            merged_fields.update(child_schema.fields)
+            if merged_fields != child_schema.fields:
+                child_schema.fields = merged_fields
+                changed_any = True
+        if not changed_any:
+            break
+
+    # Register unambiguous short schema names only
+    for sname, owners in short_schema_owners.items():
+        if len(owners) == 1:
+            only_qname = next(iter(owners))
+            idx.schemas.setdefault(sname, idx.schemas[only_qname])
+
     return idx
+
+
+def _expr_dotted_or_short(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        left = _expr_dotted_or_short(expr.value)
+        return f"{left}.{expr.attr}" if left else expr.attr
+    if isinstance(expr, ast.Subscript):
+        return _expr_dotted_or_short(expr.value)
+    return None
+
+
+def _resolve_base_schema(base_expr: str, cur_mod: str, idx: PyRepoIndex) -> SchemaSpec | None:
+    if base_expr in idx.schemas:
+        return idx.schemas[base_expr]
+    sym_table = idx.module_symbols.get(cur_mod, {})
+    if base_expr in sym_table:
+        target = sym_table[base_expr]
+        if target in idx.schemas:
+            return idx.schemas[target]
+    if "." in base_expr:
+        head, tail = base_expr.split(".", 1)
+        if head in sym_table:
+            candidate = f"{sym_table[head]}.{tail}"
+            if candidate in idx.schemas:
+                return idx.schemas[candidate]
+    local_qname = f"{cur_mod}.{base_expr}"
+    if local_qname in idx.schemas:
+        return idx.schemas[local_qname]
+    return None
 
 
 def _resolve_relative_import(cur_mod: str, module: str | None, level: int, is_init: bool) -> str:
@@ -166,11 +246,23 @@ def _has_decorator(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, 
     return False
 
 
-def _try_extract_class_schema(node: ast.ClassDef, mod: str, rel_file: str) -> SchemaSpec | None:
+def _is_classvar_annotation(ann: ast.expr) -> bool:
+    if isinstance(ann, ast.Subscript):
+        return _expr_short_name(ann.value) == "ClassVar"
+    return _expr_short_name(ann) == "ClassVar"
+
+
+def _try_extract_class_schema(
+    node: ast.ClassDef,
+    mod: str,
+    rel_file: str,
+    force_model: bool = False,
+    force_typed_dict: bool = False,
+) -> SchemaSpec | None:
     is_dc = _has_decorator(node, "dataclass")
     base_names = {_expr_short_name(b) for b in node.bases}
-    is_typed_dict = "TypedDict" in base_names
-    is_model = is_dc or is_typed_dict or bool(base_names & SCHEMA_BASES)
+    is_typed_dict = force_typed_dict or ("TypedDict" in base_names)
+    is_model = force_model or is_dc or is_typed_dict or bool(base_names & SCHEMA_BASES)
     if not is_model:
         return None
 
@@ -186,6 +278,8 @@ def _try_extract_class_schema(node: ast.ClassDef, mod: str, rel_file: str) -> Sc
             fname = stmt.target.id
             if fname.startswith("_"):
                 continue
+            if _is_classvar_annotation(stmt.annotation):
+                continue
             tag, allows_none, literals, explicit_req = _parse_type_annotation(stmt.annotation)
             has_default = stmt.value is not None and not _is_pydantic_required_field(stmt.value)
             if is_typed_dict:
@@ -199,7 +293,7 @@ def _try_extract_class_schema(node: ast.ClassDef, mod: str, rel_file: str) -> Sc
                 tag = f"{tag}|none"
             fields[fname] = FieldSpec(name=fname, type_tag=tag, required=req, literals=literals)
 
-    if not fields:
+    if not fields and not force_model:
         return None
     qname = f"{mod}.{node.name}"
     access_mode = "dict" if is_typed_dict else "attr"

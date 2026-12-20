@@ -121,7 +121,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         indexed_funcs = len({id(v) for v in py_idx.functions.values()}) + len(ts_idx.functions)
         indexed_schemas = len({id(v) for v in py_idx.schemas.values()}) + len({id(v) for v in ts_idx.schemas.values()})
 
-        py_res = audit_python_tests(repo_root, layout.py_tests, py_idx, changed_lines=changed)
+        py_res = audit_python_tests(
+            repo_root,
+            layout.py_tests,
+            py_idx,
+            changed_lines=changed,
+            conftest_files=layout.py_conftests,
+        )
         ts_res = audit_ts_tests(
             repo_root,
             layout.ts_tests,
@@ -136,16 +142,15 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         unknown_counts["parse_failed_files"] = len(parse_failed)
         unknown_counts["unknown_payloads"] = py_res.unknown_payloads + ts_res.unknown_payloads
         unknown_counts["unresolved_targets"] = py_res.unresolved_targets
-        unknown_counts["skipped_conftest_files"] = len(layout.py_conftests)
+        unknown_counts["skipped_conftest_files"] = max(0, len(layout.py_conftests) - py_res.audited_conftest_files)
         unknown_counts["ts_unresolved_mocks"] = ts_res.ts_unresolved_mocks
         if parse_failed:
             blindspots.append(
                 f"以下 {len(parse_failed)} 个 Python 文件因语法错误未能解析（不在审计覆盖内）：`{', '.join(parse_failed[:10])}`"
             )
-        if layout.py_conftests:
-            rel_conftests = [p.resolve().relative_to(repo_root).as_posix() for p in layout.py_conftests]
+        if py_res.audited_conftest_files > 0:
             blindspots.append(
-                f"发现 {len(rel_conftests)} 个 `conftest.py`（`{', '.join(rel_conftests[:10])}`），当前未作为测试文件审计。"
+                f"已将 {py_res.audited_conftest_files} 个 `conftest.py` 纳入 Mock 配置审计（仅检查 Mock 目标/契约/约束，跳过断言空壳规则）。"
             )
         findings.extend(py_res.findings)
         findings.extend(ts_res.findings)
