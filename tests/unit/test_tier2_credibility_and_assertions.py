@@ -125,3 +125,21 @@ def test_tier2_12_baseline_failure_retains_mutation_meta_details(tmp_path: Path)
     assert meta["baseline_failed"] is True
     assert len(meta["passed_env_names"]) > 0
     assert ".env" in meta["dotenv_skipped"]
+
+
+def test_tier2_12_mixed_py_ts_repo_default_verify_does_not_crash(tmp_path: Path) -> None:
+    repo = tmp_path / "mixed_default_repo"
+    (repo / "app").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (repo / "web").mkdir()
+    (repo / "app" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "app" / "calc.py").write_text("def add(a: int, b: int) -> int:\n    return a + b\n", encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text("from app.calc import add\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8")
+    (repo / "web" / "ui.ts").write_text("export function inc(x: number): number { return x + 1; }\n", encoding="utf-8")
+
+    out_dir = tmp_path / "out_mix"
+    code = main(["verify", str(repo), "--out", str(out_dir)])
+    assert code == 0
+    data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert data["metrics"]["killed_mutants"] == 1
+    assert "web/ui.ts" in data["mutation_meta"]["skipped_other_lang_sources"]

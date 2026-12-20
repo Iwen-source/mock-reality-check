@@ -229,6 +229,21 @@ def run_micro_mutations(
     if changed_lines is not None and not target_files:
         sources = [p for p in sources if p.resolve().relative_to(root).as_posix() in changed_lines]
 
+    # When target_files is omitted on a mixed Py+TS repo, align auto-discovered sources with the detected runner
+    # instead of raising an explicit-mixed-target error.
+    skipped_other_lang: list[str] = []
+    if target_files is None and not custom_cmd:
+        has_py_src = any(p.suffix == ".py" for p in sources)
+        has_ts_src = any(p.suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") for p in sources)
+        if has_py_src and has_ts_src:
+            auto_cmd = _resolve_test_command(layout, test_files, None, target_files=None)
+            if auto_cmd and any("pytest" in part.lower() for part in auto_cmd):
+                skipped_other_lang = [p.resolve().relative_to(root).as_posix() for p in sources if p.suffix != ".py"]
+                sources = [p for p in sources if p.suffix == ".py"]
+            elif auto_cmd:
+                skipped_other_lang = [p.resolve().relative_to(root).as_posix() for p in sources if p.suffix == ".py"]
+                sources = [p for p in sources if p.suffix != ".py"]
+
     sorted_sources = sorted(sources, key=lambda p: p.resolve().relative_to(root).as_posix())
     per_file_cands: list[list[CandidateMutant]] = []
     total_candidates = 0
@@ -255,6 +270,7 @@ def run_micro_mutations(
         "shared_dirs": [],
         "skipped_paths": [],
         "dotenv_skipped": [],
+        "skipped_other_lang_sources": skipped_other_lang,
         "sampling_strategy": "deterministic_round_robin_by_file",
         "total_candidates": total_candidates,
         "selected_mutants": len(candidates),
@@ -267,7 +283,7 @@ def run_micro_mutations(
         return [], [], meta
 
     try:
-        cmd = _resolve_test_command(layout, test_files, custom_cmd, target_files=target_files or sorted_sources)
+        cmd = _resolve_test_command(layout, test_files, custom_cmd, target_files=target_files)
     except RuntimeError as exc:
         raise BaselineFailureError(str(exc), exit_code=None, output_tail="", meta=meta) from exc
     if not cmd:

@@ -38,10 +38,15 @@ def test_py_bad_repo_passes_pytest_yet_mrc_catches_all_seven_rules(tmp_path: Pat
     rule_counts: dict[str, int] = {}
     for f in report_data["findings"]:
         rule_counts[f["rule_id"]] = rule_counts.get(f["rule_id"], 0) + 1
-    assert rule_counts["MRC001"] == 1
-    assert rule_counts["MRC003"] == 1
-    assert rule_counts["MRC005"] == 1
-    assert rule_counts["MRC006"] == 1
+    assert rule_counts == {
+        "MRC001": 1,
+        "MRC002": 7,
+        "MRC003": 1,
+        "MRC004": 6,
+        "MRC005": 1,
+        "MRC006": 1,
+        "MRC007": 7,
+    }
     assert report_data["metrics"]["survived_mutants"] >= 1
     assert report_data["metrics"]["checked_mocks"] == (
         report_data["metrics"]["resolved_mocks"] + report_data["metrics"]["unresolved_mocks"]
@@ -76,6 +81,10 @@ def test_ts_bad_repo_static_scan_catches_vitest_mock_drift(tmp_path: Path):
     report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     found_rules = {f["rule_id"] for f in report_data["findings"]}
     assert found_rules == {"MRC001", "MRC002", "MRC003", "MRC006"}
+    ts_rule_counts: dict[str, int] = {}
+    for f in report_data["findings"]:
+        ts_rule_counts[f["rule_id"]] = ts_rule_counts.get(f["rule_id"], 0) + 1
+    assert ts_rule_counts == {"MRC001": 1, "MRC002": 3, "MRC003": 1, "MRC006": 1}
     assert report_data["metrics"]["checked_mocks"] == (
         report_data["metrics"]["resolved_mocks"] + report_data["metrics"]["unresolved_mocks"]
     )

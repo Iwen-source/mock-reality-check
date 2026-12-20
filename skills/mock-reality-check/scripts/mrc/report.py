@@ -90,7 +90,10 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "indexed_schemas": summary.indexed_schemas,
             "checked_mocks": summary.checked_mocks,
             "resolved_mocks": summary.resolved_mocks,
-            "unresolved_mocks": summary.checked_mocks - summary.resolved_mocks,
+            "unresolved_mocks": (
+                summary.unknown_counts.get("unresolved_targets", 0)
+                + summary.unknown_counts.get("ts_unresolved_mocks", 0)
+            ),
             "checked_mocks_definition": "attempted mock/patch/spy/mockValue sites across Python and TS; invariant: checked_mocks == resolved_mocks + unresolved_mocks",
             "checked_tests": summary.checked_tests,
             "total_unknowns": summary.total_unknowns,

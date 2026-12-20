@@ -121,8 +121,8 @@ class AuditSummary:
 
     @property
     def total_unknowns(self) -> int:
-        # Exclude sub-counters that are already included in a parent counter (avoid double counting)
-        sub_keys = {"undeclared_alias_mocks"}
+        # Exclude sub-counters already represented in parent counters (avoid double counting)
+        sub_keys = {"undeclared_alias_mocks", "rejected_value_mocks"}
         return sum(v for k, v in self.unknown_counts.items() if k not in sub_keys and isinstance(v, int) and v > 0)
 
     @property

@@ -210,7 +210,7 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 | 规则 | Python | TS / JS | 检查方向与主要限制 |
 | --- | --- | --- | --- |
 | MRC001 | 支持（含 `conftest.py` 与类内 fixture、别名 `patch`、拼错顶层包名 `POSSIBLE`、`create=True` 降级 `POSSIBLE`） | 支持（`vi.mock`、`spyOn` 含 `Class.prototype` 幽灵方法；未声明 `@/` 计入盲区） | 不存在或未导出的 Mock / Spy 目标；动态导入、动态属性与 `conftest` 模块级 `.start()` 计入盲区 |
-| MRC002 | 支持（`@dataclass`/`BaseModel`/`TypedDict`/`NamedTuple`、继承合并、排除 `ClassVar`） | 支持（`interface` 含 `extends` 且防同名串话、类方法、单参箭头、`beforeEach`、`mockImplementation`；`mockRejectedValue` 单独计数） | 返回字段、必填项、类型及访问方式漂移；未知/嵌套未知载荷、CommonJS (`module.exports`/`exports.*`)、重导出 `export {...} from` 与同名 Schema 冲突计入盲区 |
+| MRC002 | 支持（`@dataclass`/`BaseModel`/`TypedDict`/`NamedTuple`、继承合并、排除 `ClassVar`） | 支持（`interface` 含 `extends` 且防同名串话、类方法、单参箭头[无返回注解时仅做参数数量与存在性索引]、`beforeEach`、`mockImplementation`；`mockRejectedValue` 单独计数） | 返回字段、必填项、类型及访问方式漂移；未知/嵌套未知载荷、CommonJS (`module.exports`/`exports.*`)、重导出 `export {...} from` 与同名 Schema 冲突计入盲区 |
 | MRC003 | 支持（`assert_called*_with`、`assert_any_call`） | 支持（`toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith`） | 调用断言与真实签名冲突；需成功关联真实函数和参数 |
 | MRC004 | 支持 | 不适用（Python only） | Python 内部 Mock 缺少 `autospec`/`spec_set` 约束 |
 | MRC005 | 支持 | 不适用（Python only） | 用 Mock 替换被测函数自身 |
@@ -223,7 +223,7 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 
 `mutate` / `verify` 在 `<out>/../.sandbox` 创建工作副本并修改副本中的目标源文件。**工作副本不是安全隔离环境**：
 - 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值；注意白名单包含 `HOME`/`USERPROFILE`/`PYTHONPATH`/`NODE_OPTIONS` 以保证运行时正常，故用户主目录配置仍可读）。`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
-- **默认全复制模式（不共享目录）**：不再通过硬链接或目录链接共享任何原仓库目录（单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 会跳过并在报告清单中明示），确保默认配置下不写回原仓库。如需提速，可显式传入 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。
+- **默认全复制模式（不共享目录）**：工具自身不再通过硬链接或目录链接共享任何原仓库目录（单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 会跳过并在报告清单中明示）；大仓库全复制会增加磁盘与复制耗时，如需提速可显式传入 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。注意：测试代码若主动读写绝对路径或 `$HOME` 下文件，仍可能触及副本外文件。
 - 目标测试仍继承当前用户权限和网络访问能力，可能访问外部服务；重定向临时目录不能保证第三方测试的所有写入都在该目录。
 
 请仅对可信项目、可丢弃副本和合适虚拟环境运行；需要隔离不可信代码时由操作系统、容器或虚拟机提供边界。不要把生产凭据或真实业务数据交给不可信测试。
