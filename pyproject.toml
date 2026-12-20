@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mock-reality-check"
-version = "0.2.0"
+version = "0.2.1"
 description = "审查 Python 与 TypeScript 测试中的 Mock 契约、断言与有限微变异结果"
 readme = "README.md"
 license = "MIT"

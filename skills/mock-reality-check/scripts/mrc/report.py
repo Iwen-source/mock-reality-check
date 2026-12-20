@@ -97,6 +97,7 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "checked_mocks_definition": "attempted mock/patch/spy/mockValue sites across Python and TS; invariant: checked_mocks == resolved_mocks + unresolved_mocks",
             "checked_tests": summary.checked_tests,
             "total_unknowns": summary.total_unknowns,
+            "total_unknowns_note": "Excludes sub-counters already represented in parent counters (undeclared_alias_mocks in ts_unresolved_mocks; rejected_value_mocks in resolved_mocks) to avoid double counting.",
             "unknown_counts": summary.unknown_counts,
             "unknown_counts_by_level": {
                 "file_level": {
@@ -209,6 +210,11 @@ def render_markdown(summary: AuditSummary) -> str:
         skipped_paths = summary.mutation_meta.get("skipped_paths") or []
         if skipped_paths:
             lines.append(f"- 工作副本中跳过的目录/文件：`{', '.join(skipped_paths)}`")
+        skipped_other_lang = summary.mutation_meta.get("skipped_other_lang_sources") or []
+        if skipped_other_lang:
+            lines.append(
+                f"- 混合仓库按探测运行器自动跳过的异语言源文件（不在本次变异覆盖内）：`{', '.join(skipped_other_lang)}`"
+            )
 
     lines.extend(["", "## 2. 问题清单", ""])
     if not summary.findings:
@@ -258,7 +264,7 @@ def render_markdown(summary: AuditSummary) -> str:
                 "unresolved_targets": "[Mock级] Python 未解析/外部/幽灵 Patch 数",
                 "ts_unresolved_mocks": "[Mock级] TS/JS 未解析/外部/幽灵 Mock/Spy 数",
                 "undeclared_alias_mocks": "[Mock级] 未在 tsconfig 声明的 `@/` 别名 Mock 数（已计入 TS 未解析）",
-                "rejected_value_mocks": "[Mock级] TS `mockRejectedValue` 异常载荷数（不按正常返回契约校验）",
+                "rejected_value_mocks": "[Mock级] TS `mockRejectedValue` 异常载荷数（已计入成功解析 Mock，不重复计入 total_unknowns，不按正常返回契约校验）",
                 "conftest_dynamic_mocks": "[Mock级] conftest 模块级 `.start()` 动态 Mock 数",
                 "unknown_payloads": "[载荷级] 动态/未知/嵌套未知 Mock 返回载荷数",
                 "ambiguous_schemas": "[Schema级] 同名 Schema 短名冲突数",

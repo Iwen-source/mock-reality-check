@@ -1,5 +1,11 @@
 # 更新记录
 
+## 0.2.1 - 2026-12-20
+
+- **混合仓库默认 `verify` 修复**：未指定 `--target` 时，按探测到的测试运行器自动筛选对应语言源文件，并在 Markdown 与 JSON 报告中同时列明跳过的异语言源文件清单（`skipped_other_lang_sources`）。
+- **统计口径澄清**：`unresolved_mocks` 改为真实求和 `unresolved_targets + ts_unresolved_mocks`；`total_unknowns` 排除子计数 `undeclared_alias_mocks` 与 `rejected_value_mocks` 并在报告中明示口径。
+- **测试与文档**：E2E 锁死 `py_bad_repo` 与 `ts_bad_repo` 全规则精确计数；补充 `0.2.x` 技术更新博客与系统架构图（`docs/blog-v0.2-release.md`）。
+
 ## 0.2.0 - 2026-12-20
 
 ### 破坏性 / 语义变更与迁移影响
