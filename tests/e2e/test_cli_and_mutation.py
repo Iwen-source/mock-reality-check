@@ -67,6 +67,23 @@ def test_ts_bad_repo_static_scan_catches_vitest_mock_drift(tmp_path: Path):
     assert {"MRC001", "MRC002", "MRC003", "MRC006"}.issubset(found_rules)
 
 
+def test_ts_clean_repo_passes_verify_with_node_test_runner(tmp_path: Path):
+    node = shutil.which("node")
+    if not node:
+        import pytest
+        pytest.skip("node executable not found on PATH")
+    ts_clean = FIXTURES / "ts_clean_repo"
+    out_dir = tmp_path / "ts_clean_report"
+    rc = main(["verify", str(ts_clean), "--cmd", "node --test src/calc.test.mjs", "--out", str(out_dir)])
+    assert rc == 0
+
+    report_data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
+    assert report_data["metrics"]["total_findings"] == 0
+    assert report_data["metrics"]["total_mutants"] >= 2
+    assert report_data["metrics"]["survived_mutants"] == 0
+    assert report_data["metrics"]["mutation_score"] == 1.0
+
+
 def test_git_diff_slicing_limits_audit_to_modified_files(tmp_path: Path):
     repo = tmp_path / "git_demo"
     shutil.copytree(FIXTURES / "py_clean_repo", repo)

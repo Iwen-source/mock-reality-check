@@ -66,7 +66,7 @@ flowchart TB
     class Summary,Report,Output result
 ```
 
-图中实线表示调用或数据流，虚线表示 Agent 根据 Skill 执行操作。静态层只分析能识别的源码与测试写法；变异层会实际执行测试。工作副本可能通过硬链接或目录链接共享资源，不提供安全隔离。
+图中实线表示调用或数据流，虚线表示 Agent 根据 Skill 执行操作。静态层只分析能识别的源码与测试写法；变异层在工作副本中实际执行测试，不提供安全隔离。
 
 ### 一次审查的执行流程
 
@@ -106,7 +106,7 @@ flowchart TD
     Merge --> Output["写出 report.md / report.json<br/>按发现及阈值返回退出码"]
 ```
 
-没有候选时会跳过测试执行，因此零变异不能当成有效覆盖证明。基线失败时停止变异并返回执行错误；`SURVIVED` 需要排查覆盖缺口、等价变异与不可达路径，`KILLED` 也需要确认失败原因。
+没有候选时会跳过测试执行，在报告中显式警告且退出码不为 0（不构成变异验证）。基线失败时停止变异、保留静态发现写入报告并返回退出码 3；`SURVIVED` 需要排查覆盖缺口、等价变异与不可达路径，`ERROR` 与 `TIMEOUT` 单列且不计入击杀。
 
 ### 核心代码导航
 
@@ -189,11 +189,11 @@ mrc scan /path/to/repo --out /path/to/reports
 # 静态扫描：读取源码与测试，写报告；不执行目标项目测试
 python skills/mock-reality-check/scripts/mrc.py scan /path/to/repo --out /path/to/reports
 
-# 根据 Git 基线限制静态审查范围
+# 根据 Git 基线按改动行（含未跟踪文件）限制静态审查范围
 python skills/mock-reality-check/scripts/mrc.py scan /path/to/repo --diff HEAD --out /path/to/reports
 
-# 静态检查 + 执行工作副本中的目标测试
-python skills/mock-reality-check/scripts/mrc.py verify /path/to/repo   --target billing/checkout.py --tests tests/test_checkout.py   --max-mutants 20 --out /path/to/reports
+# 静态检查 + 执行工作副本中的目标测试（可加 --env / --no-share / --max-mutant-timeout / --mutation-budget）
+python skills/mock-reality-check/scripts/mrc.py verify /path/to/repo --target billing/checkout.py --tests tests/test_checkout.py --max-mutants 20 --out /path/to/reports
 
 # 单独运行变异验证，或解释规则/已有发现
 python skills/mock-reality-check/scripts/mrc.py mutate /path/to/repo --target billing/checkout.py --tests tests/test_checkout.py --out /path/to/reports
@@ -203,40 +203,43 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 
 `--cmd` 可以指定测试命令，例如 `--cmd "python -m pytest -q tests/test_checkout.py"`。它会实际执行命令；仅用于可信项目和用户授权的环境。首次使用优先指定少量目标文件和测试，先检查基线与报告，再决定门禁策略。
 
-## 检查规则
+## 检查规则与双语言支持矩阵
 
-| 规则 | 检查方向 | 主要限制 |
-| --- | --- | --- |
-| MRC001 | 不存在或未导出的 Mock / Spy 目标 | 动态导入、动态属性和复杂别名可能无法解析 |
-| MRC002 | 返回字段、必填项、类型及访问方式漂移 | 仅依据可提取的契约和载荷；未知不等于验证通过 |
-| MRC003 | 调用断言与真实签名冲突 | 需成功关联真实函数和参数 |
-| MRC004 | Python 内部 Mock 缺少规格约束 | 需结合替身用途判断，不能机械增加 autospec |
-| MRC005 | 用 Mock 替换被测函数自身 | 命名及静态调用关系可能不完整，需人工核对 |
-| MRC006 | 恒真、空壳或只检查存在性的弱断言 | 间接断言、框架辅助函数可能需要人工复核 |
-| MRC007 | 变异后测试仍返回成功 | 存活可能来自覆盖不足，也可能是等价变异或不可达路径 |
+| 规则 | Python | TS / JS | 检查方向与主要限制 |
+| --- | --- | --- | --- |
+| MRC001 | 支持（含 `conftest.py`、别名 `patch`、`create=True` 降级 `POSSIBLE`） | 支持（`vi.mock`、`spyOn` 含 `Class.prototype`，不盲猜未声明 `@/`） | 不存在或未导出的 Mock / Spy 目标；动态导入与动态属性计入未解析盲区 |
+| MRC002 | 支持（`@dataclass`/`BaseModel`/`TypedDict`/`NamedTuple`、继承合并、排除 `ClassVar`） | 支持（`interface` 含 `extends`、类方法、`beforeEach`、`mockImplementation`） | 返回字段、必填项、类型及访问方式漂移；未知载荷显式计数，不等价于通过 |
+| MRC003 | 支持（`assert_called*_with`、`assert_any_call`） | 支持（`toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith`） | 调用断言与真实签名冲突；需成功关联真实函数和参数 |
+| MRC004 | 支持 | 不适用（Python only） | Python 内部 Mock 缺少 `autospec`/`spec_set` 约束 |
+| MRC005 | 支持 | 不适用（Python only） | 用 Mock 替换被测函数自身 |
+| MRC006 | 支持 | 支持（剥离注释与字符串字面量） | 恒真、空壳或仅检查存在性的弱断言 |
+| MRC007 | 支持（AST + `compile()` 预检，6 类算子） | 支持（注释/字符串/泛型防护，无编译器预检，4 类算子） | 变异后测试仍返回 0；按文件轮询抽样，`TIMEOUT`/`ERROR` 不计入击杀 |
 
-详细示例见 [规则手册](skills/mock-reality-check/references/rules.md)。Python 与 TS 的识别能力不完全相同；这不是完整的跨语言契约证明。
+详细示例见 [规则手册](skills/mock-reality-check/references/rules.md)。静态扫描对同一输入具有确定性；变异层受运行环境与超时影响，不承诺跨机逐字一致。
 
 ## 执行测试与工作副本边界
 
-`mutate` / `verify` 在 `<out>/../.sandbox` 创建工作副本并修改副本中的目标源文件。**工作副本不是安全隔离环境**：大文件可能采用硬链接，`node_modules`、`data`、`public` 等目录可能通过链接共享；目标测试仍继承当前用户权限、环境变量和网络访问能力，可能写回共享资源或访问外部服务。重定向临时目录也不能保证第三方测试的所有写入都在该目录。
+`mutate` / `verify` 在 `<out>/../.sandbox` 创建工作副本并修改副本中的目标源文件。**工作副本不是安全隔离环境**：
+- 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值）；`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
+- `data`、`uploads`、`public`、`assets` 与大文件默认采用复制（单文件 >50MB 跳过并在报告标注），不再通过硬链接或目录链接共享；`node_modules`、`.cache`、`.turbo` 默认通过目录链接共享（测试写入会落回原仓库，可用 `--no-share` 改为全复制）。
+- 目标测试仍继承当前用户权限和网络访问能力，可能访问外部服务；重定向临时目录不能保证第三方测试的所有写入都在该目录。
 
-请使用可信项目、可丢弃的副本和合适的虚拟环境；需要隔离不可信代码时由操作系统、容器或虚拟机提供边界。不要把生产凭据或真实业务数据交给不可信测试。
+请仅对可信项目、可丢弃副本和合适虚拟环境运行；需要隔离不可信代码时由操作系统、容器或虚拟机提供边界。不要把生产凭据或真实业务数据交给不可信测试。
 
-Python 变异候选会先做 `compile()` 语法检查；TS/JS 变异采用文本替换，没有等价的编译预检。当前非零测试退出记为 `KILLED`，其中可能包含编译、依赖或基础设施失败；`TIMEOUT` 单独记录，但当前总分也将其计入检出。因此应同时查看明细与测试输出，不能把“100% 分数”当成所有业务分支都被精确断言。
+Python 变异候选会先做 `compile()` 语法检查；TS/JS 变异采用文本替换（已跳过注释、字符串与泛型/箭头），没有等价的编译预检。非零退出按启发式区分业务断言失败（`KILLED`）与收集/语法/依赖错误（`ERROR`），每个变异均留存退出码与末 2KB 输出尾部；`TIMEOUT` 单列且**不计入击杀**。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，总预算耗尽后剩余变异记为 `SKIPPED`（不计入分母）。单变异超时上限由 `--max-mutant-timeout`（默认 120s）控制，总预算由 `--mutation-budget` 控制。
 
-工具先执行一次未变异基线。没有候选时不会进行有效变异验证；零测试、零候选或动态结构未被解析，均不能用退出码 0 证明覆盖充分。建议先阅读扫描文件数、测试数、Mock 数和变异数量，再解释结论。
+工具先执行一次未变异基线。基线失败时会保留静态扫描发现写入报告并返回退出码 3；零候选时在报告显式警告且退出码为 1（不为 0）。零发现报告均附带已检查 Mock 数、成功解析数与未解析/未知项计数。
 
 ## 报告与退出码
 
-默认写入 `<repo>/.mrc/report/report.md` 与 `report.json`；可用 `--out` 放到仓库外。报告包含发现、源码位置、指标和已识别的盲区。
+默认写入 `<repo>/.mrc/report/report.md` 与 `report.json`（含 `report_meta` 版本/命令/时间戳/schema 1.1，使用相对仓库名不泄漏本机绝对路径）；可用 `--out` 放到仓库外。报告包含发现、源码位置、指标、变异输出尾部与未解析盲区统计。
 
 | 退出码 | 含义 |
 | --- | --- |
-| 0 | 未达到当前规则阈值，不证明完整覆盖 |
-| 1 | 有低于阻断阈值的 MED 警告 |
+| 0 | 未达到当前规则阈值（且 `mutate`/`verify` 执行了有效变异），不代表完整覆盖 |
+| 1 | 存在低于阻断阈值的 MED 警告，或 `mutate`/`verify` 零候选（未构成变异验证） |
 | 2 | 发现达到 `--fail-on` 阈值的问题，默认 HIGH |
-| 3 | 路径、参数或执行错误，包括基线测试失败 |
+| 3 | 路径、参数（含 `--max-mutants <= 0`）或执行错误，包括基线测试失败（此时静态报告仍会生成） |
 
 不应把消灭全部发现作为唯一目标。对照源码复核规则适用性，优先修复已确认的契约冲突与行为断言；解释误报、等价变异和未验证内容。
 

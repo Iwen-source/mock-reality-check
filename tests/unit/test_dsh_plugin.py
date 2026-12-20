@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
 import mrc
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,7 +67,7 @@ def test_skill_md_locator_forbids_dot_fallback():
 def test_dsh_node_adapter_registers_skill_cleanly():
     node = shutil.which("node")
     if not node:
-        return
+        pytest.skip("node executable not found on PATH")
     script = (
         "import { apply } from './dsh/index.js'\n"
         "const got = []\n"

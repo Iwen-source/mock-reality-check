@@ -45,7 +45,7 @@ export function loadSkill(skillDir = SKILL_DIR) {
     name: meta.name || 'mock-reality-check',
     description:
       meta.description ||
-      'Deterministically audit unit tests for hallucinated mocks, schema drift, hollow assertions, and surviving micro-mutants.',
+      'Audit unit tests with deterministic static checks for hallucinated mocks, schema drift, and hollow assertions, plus working-copy micro-mutation checks.',
     whenToUse: meta.description || undefined,
     source: 'custom',
     path: join(skillDir, 'SKILL.md'),

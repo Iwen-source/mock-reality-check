@@ -16,10 +16,6 @@ SKILL_DIR=""
 for d in \
   '${CLAUDE_SKILL_DIR}' \
   "${DSH_SKILL_DIR:-}" \
-  "./.agents/skills/mock-reality-check" \
-  "./.claude/skills/mock-reality-check" \
-  "./.workbuddy/skills/mock-reality-check" \
-  "./skills/mock-reality-check" \
   "$HOME/.agents/skills/mock-reality-check" \
   "$HOME/.claude/skills/mock-reality-check" \
   "${CODEX_HOME:-$HOME/.codex}/skills/mock-reality-check" \
@@ -28,9 +24,13 @@ for d in \
   "$HOME/.gemini/config/plugins/mock-reality-check/skills/mock-reality-check" \
   "$HOME/.gemini/antigravity/skills/mock-reality-check" \
   "${DSH_HOME:-$HOME/.dsh}/skills/mock-reality-check" \
-  "$HOME/.dsh/skills/mock-reality-check"; do
+  "$HOME/.dsh/skills/mock-reality-check" \
+  "./.agents/skills/mock-reality-check" \
+  "./.claude/skills/mock-reality-check" \
+  "./.workbuddy/skills/mock-reality-check" \
+  "./skills/mock-reality-check"; do
   case "$d" in ""|*'$'*) continue ;; esac
-  if [ -f "$d/scripts/mrc.py" ]; then
+  if [ -f "$d/SKILL.md" ] && [ -f "$d/scripts/mrc.py" ]; then
     SKILL_DIR="$d"
     break
   fi
@@ -41,7 +41,7 @@ if [ -z "$SKILL_DIR" ]; then
 fi
 ```
 
-其他 shell 按同样原则使用宿主提供的绝对安装路径，不必强行运行 Bash 定位脚本。
+若命中末尾 `./...` 相对路径，必须先确认该目录属于受信任的技能安装根（而非业务仓库自建目录）后再执行。PowerShell 或其他 shell 按同样原则优先使用宿主提供的绝对安装路径（如 `$env:CLAUDE_SKILL_DIR` / `$env:DSH_SKILL_DIR` / `$HOME\.gemini\...`），不必强行运行 Bash 定位脚本。
 
 ## 工作流
 
@@ -53,7 +53,7 @@ fi
 
    该命令读取源码和测试、写报告，不执行目标测试。按 Git 基线审查可加 `--diff HEAD`，明确所用基线和忽略范围。
 
-2. 阅读测试数、Mock 数、契约、发现和盲区。Python 使用 AST，TS/JS 是正则与结构化扫描；未解析、零测试或零发现不能说明完整覆盖。按 `file:line` 对照真实定义、导入位置和使用方式复核，不把推断直接当成业务事实。
+2. 阅读测试数、尝试检查的 Mock 数（`checked_mocks`）、成功解析契约的 Mock 数（`resolved_mocks`）、发现数与未解析/盲区计数（`total_unknowns` / `unknown_counts`）。Python 使用 AST（含 `conftest.py` Mock 配置审计），TS/JS 是正则与结构化扫描；**汇报零发现时，必须同步复述已检查数、成功解析数与未解析/盲区数量**，不得把零发现说成完整覆盖。按 `file:line` 对照真实定义、导入位置和使用方式复核，不把推断直接当成业务事实。
 
 3. 需要验证测试是否能发现逻辑变化时，先明确目标文件、测试命令、依赖、写入位置与共享边界。在用户已授权执行测试的范围内使用可信项目和指定环境；授权或项目可信性不明确时，先说明并请求所缺授权。
 
@@ -63,13 +63,16 @@ fi
 
    `verify` 同时静态扫描并执行变异；`mutate` 只运行变异。`--cmd` 会实际执行指定测试命令。先确认未变异基线通过；优先使用少量目标与对应测试。
 
-4. 解读变异明细。`SURVIVED` 仅证明该变异下测试命令仍成功，应排除等价变异、不可达路径与选择了错误测试等情况。`KILLED` 可能包含编译或环境错误，`TIMEOUT` 也不能等同业务断言检出；当前总分会将超时计入检出，需要分别说明数量。没有候选不算完成有效变异验证。
+4. 解读变异明细。`SURVIVED` 表示该变异下测试命令仍返回 0，应排除等价变异、不可达路径与选择了错误测试等情况；`ERROR` 表示启发式识别出的收集/语法/依赖错误；`TIMEOUT` 为超时。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，**`TIMEOUT` 与 `ERROR` 均不计入击杀**，`SKIPPED`（总预算耗尽）不计入分母。零候选时退出码不为 0，不算完成有效变异验证。
 
 5. 对已确认的问题修复并复验，交付报告、执行命令、实际结果和未验证内容。无需为追求零发现而添加无业务价值断言；不能为了迁就工具而改业务契约或删除有效测试。
 
 ## 工作副本边界
 
-`mutate` / `verify` 会执行项目测试，在 `<out>/../.sandbox` 建副本并修改副本目标文件。副本不是安全隔离环境：大文件可用硬链接，`node_modules`、`data`、`public` 等目录可通过链接共享。目标测试仍有当前用户权限、环境变量和网络能力，可能修改共享资源或外部系统。临时目录重定向不能约束所有第三方写入。
+`mutate` / `verify` 会执行项目测试，在 `<out>/../.sandbox` 建工作副本并修改副本目标文件。**副本不是安全隔离环境**：
+- 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值）；`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
+- `data`、`uploads`、`public`、`assets` 与大文件默认采用复制（单文件 >50MB 跳过并在报告标注），不再通过硬链接或目录链接共享；`node_modules`、`.cache`、`.turbo` 默认链接共享（测试写入可落回原仓库，可用 `--no-share` 改为全复制）。
+- 目标测试仍继承当前用户权限与网络访问能力，可能访问外部系统；临时目录重定向不能约束所有第三方写入。
 
 需要强隔离时使用容器、虚拟机或操作系统限制；不应对不可信代码、生产凭据或真实业务数据直接执行验证。按宿主约束选择副本、虚拟环境和输出目录。
 
@@ -89,6 +92,6 @@ python "$SKILL_DIR/scripts/mrc.py" explain <repo> --finding F-001 --out <报告�
 python "$SKILL_DIR/scripts/mrc.py" explain --rule MRC002
 ```
 
-`0` 为未达到当前规则阈值；`1` 为 MED 警告；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线失败。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
+`0` 为未达到当前规则阈值（且 `mutate`/`verify` 实际执行了变异）；`1` 为 MED 警告，或 `mutate`/`verify` 零候选（未构成有效变异验证）；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线失败（`verify` 基线失败时仍会写出静态报告）。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
 
 完整规则和示例：[references/rules.md](references/rules.md)。
