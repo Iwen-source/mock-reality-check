@@ -13,57 +13,38 @@
 Skill 负责指导 Agent 选择检查范围、运行工具并复核结果；Python 引擎负责静态提取、规则检查、变异执行和报告生成。DSH 适配器只注册随包提供的 Skill，安装插件时不会自动运行项目测试。
 
 ```mermaid
-flowchart TB
-    subgraph Access["接入层"]
-        Host["DSH / 其他 Agent 宿主"]
-        Adapter["DSH 适配器<br/>dsh/index.js"]
-        Skill["SKILL.md<br/>审查工作流与结果解读"]
-        Direct["开发者 / CI<br/>独立 Python CLI"]
-        Adapter -->|"注册技能与资源路径"| Host
-        Host -->|"读取技能说明"| Skill
+flowchart LR
+    User["开发者 / CI / Agent 宿主"] --> Access
+
+    subgraph Access["接入与编排层"]
+        Adapter["dsh/index.js<br/>DSH 插件注册"]
+        Skill["SKILL.md<br/>审查边界与结果复核"]
+        CLI["cli.py<br/>scan / mutate / verify / explain"]
+        Adapter -.->|"注册技能"| Skill
+        Skill -.->|"按授权调用"| CLI
     end
 
-    subgraph Engine["Python 分析引擎"]
-        CLI["cli.py<br/>scan / mutate / verify / explain"]
-        Discover["discover.py<br/>源码、测试与 Git 改动范围"]
-        PY["py_indexer.py + py_auditor.py<br/>Python AST 索引与测试审计"]
-        TS["ts_indexer.py + ts_auditor.py<br/>TS / JS 有限结构化扫描"]
-        Contract["contract.py + models.py<br/>契约模型与载荷、签名核对"]
-        Mutator["mutator.py<br/>生成候选、创建工作副本、执行变异"]
-        Summary["AuditSummary<br/>发现、指标、变异结果与盲区"]
-        Report["report.py<br/>报告序列化与规则说明"]
+    CLI --> Discover["discover.py<br/>源码 · 测试 · Git 改动范围"]
 
-        CLI --> Discover
-        Discover -->|"scan / verify"| PY
-        Discover -->|"scan / verify"| TS
+    subgraph Static["静态契约分析层 (scripts/mrc/)"]
+        PY["py_indexer.py + py_auditor.py<br/>Python AST 索引与断言检查"]
+        TS["ts_indexer.py + ts_auditor.py<br/>TS / JS 结构化扫描"]
+        Contract["contract.py + models.py<br/>符号存在性 · 载荷 · 签名核对"]
         PY --> Contract
         TS --> Contract
-        PY -->|"目标与断言检查"| Summary
-        TS -->|"目标与断言检查"| Summary
-        Contract -->|"契约冲突证据"| Summary
-        Discover -->|"mutate / verify"| Mutator
-        Mutator --> Summary
-        Summary --> Report
-        CLI -->|"explain：规则或已有发现"| Report
     end
 
-    Tests["目标项目的测试进程<br/>需要项目测试工具与依赖"]
-    Output["Markdown / JSON 报告<br/>终端说明与退出码"]
+    subgraph Mutation["有限变异验证层"]
+        Mutator["mutator.py<br/>工作副本 · 逐项变异 · 字节还原"]
+        Tests["目标项目测试进程<br/>基线检查 + 变异后执行"]
+        Mutator <-->|"运行测试 / 退出码"| Tests
+    end
 
-    Skill -.->|"Agent 按授权运行"| CLI
-    Direct --> CLI
-    Mutator -->|"运行基线及变异后的测试"| Tests
-    Tests -->|"退出状态与耗时"| Mutator
-    Report --> Output
-
-    classDef entry fill:#eff6ff,stroke:#2563eb,color:#172554
-    classDef analysis fill:#ecfdf5,stroke:#059669,color:#064e3b
-    classDef execution fill:#fff7ed,stroke:#ea580c,color:#7c2d12
-    classDef result fill:#f5f3ff,stroke:#7c3aed,color:#2e1065
-    class Host,Adapter,Skill,Direct,CLI entry
-    class Discover,PY,TS,Contract analysis
-    class Mutator,Tests execution
-    class Summary,Report,Output result
+    Discover -->|"scan / verify"| Static
+    Discover -->|"mutate / verify"| Mutation
+    Contract --> Report["report.py (AuditSummary)<br/>report.md / report.json + 退出码"]
+    Mutator --> Report
+    CLI -->|"explain"| Report
 ```
 
 图中实线表示调用或数据流，虚线表示 Agent 根据 Skill 执行操作。静态层只分析能识别的源码与测试写法；变异层在工作副本中实际执行测试，不提供安全隔离。
