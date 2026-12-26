@@ -6,7 +6,15 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .discover import safe_rel_posix
 from .models import FieldSpec, FuncSpec, ParamSpec, SchemaSpec
+from .ts_lexer import (
+    _split_top_level,
+    compute_ts_string_spans,
+    extract_balanced,
+    in_ts_spans,
+    strip_ts_comments,
+)
 
 TS_PRIMITIVE_MAP = {
     "string": "str",
@@ -37,52 +45,6 @@ _TS_CTRL_KEYWORDS = frozenset({"if", "for", "while", "switch", "catch", "constru
 EXPORT_CONST_RE = re.compile(r"\bexport\s+(?:const|let|var|class|enum|type|interface)\s+([A-Za-z_$][\w$]*)")
 
 
-def compute_ts_string_spans(text: str) -> list[tuple[int, int]]:
-    """Return sorted [(start, end)] intervals of all string / template / regex literals."""
-    spans: list[tuple[int, int]] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in ("'", '"', "`"):
-            quote = ch
-            start = i
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if c == quote:
-                    spans.append((start, i))
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "/" and _is_regex_start(text, i):
-            end_rx = _skip_regex_literal(text, i)
-            if end_rx > i:
-                spans.append((i, end_rx))
-                i = end_rx + 1
-                continue
-        i += 1
-    return spans
-
-
-def in_ts_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    lo, hi = 0, len(spans) - 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        s, e = spans[mid]
-        if pos < s:
-            hi = mid - 1
-        elif pos > e:
-            lo = mid + 1
-        else:
-            return True
-    return False
-
-
 @dataclass
 class TsRepoIndex:
     schemas: dict[str, SchemaSpec] = field(default_factory=dict)
@@ -95,51 +57,8 @@ class TsRepoIndex:
     unsupported_constructs: dict[str, int] = field(default_factory=dict)
 
 
-def strip_ts_comments(src: str) -> str:
-    """Replace comments with spaces while preserving all newlines for exact line numbers."""
-    out: list[str] = []
-    i = 0
-    n = len(src)
-    in_str: str | None = None
-    while i < n:
-        ch = src[i]
-        if in_str:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(src[i + 1])
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_str = ch
-            out.append(ch)
-            i += 1
-            continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "/":
-            while i < n and src[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and src[i + 1] == "*":
-            out.append("  ")
-            i += 2
-            while i < n and not (src[i] == "*" and i + 1 < n and src[i + 1] == "/"):
-                out.append("\n" if src[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append("  ")
-                i += 2
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
-
-
 def ts_module_key(root: Path, path: Path) -> str:
-    rel = path.resolve().relative_to(root.resolve()).as_posix()
+    rel = safe_rel_posix(root, path)
     for suffix in (".d.ts", ".tsx", ".ts", ".mjs", ".cjs", ".jsx", ".js"):
         if rel.endswith(suffix):
             rel = rel[: -len(suffix)]
@@ -155,7 +74,7 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
     short_schema_owners: dict[str, set[str]] = {}
 
     for path in ts_files:
-        rel_file = path.resolve().relative_to(root.resolve()).as_posix()
+        rel_file = safe_rel_posix(root, path)
         mkey = ts_module_key(root, path)
         idx.known_modules.add(mkey)
         idx.module_exports.setdefault(mkey, set())
@@ -308,8 +227,17 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
                 if not tok:
                     continue
                 if " as " in tok:
-                    _, alias = tok.split(" as ", 1)
-                    idx.module_exports[mkey].add(alias.strip())
+                    orig, alias = [x.strip() for x in tok.split(" as ", 1)]
+                    idx.module_exports[mkey].add(alias)
+                    orig_fn = idx.functions.get(f"{mkey}::{orig}")
+                    if orig_fn is not None:
+                        idx.functions.setdefault(f"{mkey}::{alias}", orig_fn)
+                    if f"{mkey}::{orig}" in idx.classes:
+                        idx.classes.setdefault(f"{mkey}::{alias}", idx.classes[f"{mkey}::{orig}"])
+                        for mname in idx.classes[f"{mkey}::{orig}"]:
+                            orig_m = idx.functions.get(f"{mkey}::{orig}.{mname}")
+                            if orig_m is not None:
+                                idx.functions.setdefault(f"{mkey}::{alias}.{mname}", orig_m)
                 else:
                     idx.module_exports[mkey].add(tok)
 
@@ -326,7 +254,7 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
             idx.ambiguous_schemas.append(sname)
 
     # Pass 2: Merge inherited `interface extends` fields (prefer same-module base, then unambiguous short name)
-    for _ in range(3):
+    for _ in range(16):
         changed_any = False
         for qname, (mkey, bases) in raw_interface_bases.items():
             child = idx.schemas.get(qname)
@@ -393,7 +321,7 @@ def _index_ts_class_methods(
                         raw_ret = _extract_func_return_annotation(cls_body, paren_close + 1, stop_tokens={"{", ";"})
                         line = body_base_line + cls_body.count("\n", 0, m.start(1))
                         params = _parse_ts_params(raw_params)
-                        ret_schema, is_coll = _parse_ts_return_type(raw_ret)
+                        ret_schema, is_coll, ret_allows_none = _parse_ts_return_type(raw_ret)
                         qname = f"{mkey}::{cls_name}.{mname}"
                         idx.classes.setdefault(f"{mkey}::{cls_name}", set()).add(mname)
                         idx.functions[qname] = FuncSpec(
@@ -405,6 +333,7 @@ def _index_ts_class_methods(
                             params=params,
                             return_schema=ret_schema,
                             return_is_collection=is_coll,
+                            return_allows_none=ret_allows_none,
                             is_method=True,
                         )
                         # Advance past method body `{ ... }` if present
@@ -430,7 +359,7 @@ def _register_ts_func(
     is_exported: bool,
 ) -> None:
     params = _parse_ts_params(raw_params)
-    ret_schema, is_coll = _parse_ts_return_type(raw_ret)
+    ret_schema, is_coll, ret_allows_none = _parse_ts_return_type(raw_ret)
     qname = f"{mkey}::{fname}"
     fspec = FuncSpec(
         name=fname,
@@ -441,6 +370,7 @@ def _register_ts_func(
         params=params,
         return_schema=ret_schema,
         return_is_collection=is_coll,
+        return_allows_none=ret_allows_none,
         is_method=False,
     )
     idx.functions[qname] = fspec
@@ -463,7 +393,6 @@ def _extract_func_return_annotation(text: str, pos: int, stop_tokens: set[str]) 
         if ch in ("<", "(", "[", "{"):
             if ch == "{" and depth == 0 and "{" in stop_tokens:
                 # Object literal return type `: { a: number } {` vs function body `{`
-                after_brace = ""
                 _, close_b = extract_balanced(text, i, "{", "}")
                 if close_b < n:
                     rest = text[close_b + 1 : close_b + 40].lstrip()
@@ -500,84 +429,6 @@ def _find_top_level_arrow(tail: str) -> int:
     return -1
 
 
-def _is_regex_start(text: str, slash_idx: int) -> bool:
-    """Heuristic: `/` starts a JS regex literal when preceded by an operator/delimiter/keyword, not a value."""
-    if slash_idx + 1 >= len(text) or text[slash_idx + 1] in ("/", "*"):
-        return False
-    j = slash_idx - 1
-    while j >= 0 and text[j].isspace():
-        j -= 1
-    if j < 0:
-        return True
-    prev = text[j]
-    if prev in ("(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "~", "^"):
-        return True
-    # Check preceding keyword like `return /foo/`
-    m_kw = re.search(r"([A-Za-z_$][\w$]*)$", text[max(0, j - 12) : j + 1])
-    if m_kw and m_kw.group(1) in ("return", "throw", "case", "typeof", "void", "delete", "await"):
-        return True
-    return False
-
-
-def _skip_regex_literal(text: str, slash_idx: int) -> int:
-    """Return index of closing `/` of a JS regex literal, or `slash_idx` if unclosed on same line."""
-    i = slash_idx + 1
-    n = len(text)
-    in_class = False
-    while i < n and text[i] != "\n":
-        ch = text[i]
-        if ch == "\\" and i + 1 < n:
-            i += 2
-            continue
-        if ch == "[":
-            in_class = True
-        elif ch == "]":
-            in_class = False
-        elif ch == "/" and not in_class:
-            return i
-        i += 1
-    return slash_idx
-
-
-def extract_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> tuple[str | None, int]:
-    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != open_ch:
-        return None, open_idx
-    depth = 0
-    in_str: str | None = None
-    i = open_idx
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_str:
-            if ch == "\\" and i + 1 < n:
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_str = ch
-            i += 1
-            continue
-        if ch == "/" and _is_regex_start(text, i):
-            end_rx = _skip_regex_literal(text, i)
-            if end_rx > i:
-                i = end_rx + 1
-                continue
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            if close_ch == ">" and i > 0 and text[i - 1] == "=":
-                i += 1
-                continue
-            depth -= 1
-            if depth == 0:
-                return text[open_idx + 1 : i], i
-        i += 1
-    return None, n
-
-
 def _parse_ts_interface_fields(body: str) -> dict[str, FieldSpec]:
     fields: dict[str, FieldSpec] = {}
     members = _split_top_level(body, seps={";", ",", "\n"})
@@ -595,11 +446,6 @@ def _parse_ts_interface_fields(body: str) -> dict[str, FieldSpec]:
             tag = f"{tag}|none"
         fields[fname] = FieldSpec(name=fname, type_tag=tag, required=required, literals=lits)
     return fields
-
-
-def _has_undefined_union(raw_type: str) -> bool:
-    parts = [p.strip() for p in _split_top_level(raw_type, seps={"|"})]
-    return "undefined" in parts
 
 
 def _parse_ts_params(raw_params: str) -> list[ParamSpec]:
@@ -632,9 +478,9 @@ def _parse_ts_params(raw_params: str) -> list[ParamSpec]:
     return params
 
 
-def _parse_ts_return_type(raw_ret: str) -> tuple[str | None, bool]:
+def _parse_ts_return_type(raw_ret: str) -> tuple[str | None, bool, bool]:
     if not raw_ret:
-        return None, False
+        return None, False, False
     t = " ".join(raw_ret.split()).strip()
     m_prom = re.match(r"^Promise\s*<(.+)>$", t)
     if m_prom:
@@ -646,21 +492,25 @@ def _parse_ts_return_type(raw_ret: str) -> tuple[str | None, bool]:
     if len(non_null) == 1:
         core = non_null[0]
         if core.endswith("[]"):
-            elem_tag, _, _ = _parse_ts_type_expr(core[:-2].strip())
-            return elem_tag, True
+            elem_tag, elem_null, _ = _parse_ts_type_expr(core[:-2].strip())
+            if elem_null and elem_tag != "any" and "none" not in elem_tag:
+                elem_tag = f"{elem_tag}|none"
+            return elem_tag, True, allows_null
         m_arr = re.match(r"^(?:Readonly)?Array\s*<(.+)>$", core)
         if m_arr:
-            elem_tag, _, _ = _parse_ts_type_expr(m_arr.group(1).strip())
-            return elem_tag, True
+            elem_tag, elem_null, _ = _parse_ts_type_expr(m_arr.group(1).strip())
+            if elem_null and elem_tag != "any" and "none" not in elem_tag:
+                elem_tag = f"{elem_tag}|none"
+            return elem_tag, True, allows_null
         tag, _, _ = _parse_ts_type_expr(core)
         if tag == "any":
-            return None, False
-        return (f"{tag}|none" if allows_null and "none" not in tag else tag), False
+            return None, False, allows_null
+        return (f"{tag}|none" if allows_null and "none" not in tag else tag), False, allows_null
 
     tag, a_null, _ = _parse_ts_type_expr(t)
     if tag == "any":
-        return None, False
-    return (f"{tag}|none" if a_null and "none" not in tag else tag), False
+        return None, False, a_null
+    return (f"{tag}|none" if a_null and "none" not in tag else tag), False, a_null
 
 
 def _parse_ts_type_expr(raw: str) -> tuple[str, bool, tuple]:
@@ -697,52 +547,3 @@ def _parse_ts_type_expr(raw: str) -> tuple[str, bool, tuple]:
 
     uniq = list(dict.fromkeys(tags))
     return "|".join(uniq), allows_null, ()
-
-
-def _split_top_level(text: str, seps: set[str]) -> list[str]:
-    chunks: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    in_str: str | None = None
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if in_str:
-            cur.append(ch)
-            if ch == "\\" and i + 1 < n:
-                cur.append(text[i + 1])
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch in ("'", '"', "`"):
-            in_str = ch
-            cur.append(ch)
-            i += 1
-            continue
-        if ch == "/" and _is_regex_start(text, i):
-            end_rx = _skip_regex_literal(text, i)
-            if end_rx > i:
-                cur.append(text[i : end_rx + 1])
-                i = end_rx + 1
-                continue
-        if ch in ("{", "(", "[", "<"):
-            depth += 1
-        elif ch in ("}", ")", "]", ">"):
-            if ch == ">" and i > 0 and text[i - 1] == "=":
-                # Arrow `=>` is never a closing generic bracket
-                pass
-            elif depth > 0:
-                depth -= 1
-        if depth == 0 and ch in seps:
-            chunks.append("".join(cur))
-            cur = []
-        else:
-            cur.append(ch)
-        i += 1
-    if cur:
-        chunks.append("".join(cur))
-    return chunks

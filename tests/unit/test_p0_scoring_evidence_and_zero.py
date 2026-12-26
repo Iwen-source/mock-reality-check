@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 from mrc.cli import main
@@ -56,12 +55,14 @@ def test_p0_05_collection_error_marked_as_error_and_output_retained(tmp_path: Pa
 
     data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     mutants = data["mutants"]
-    assert len(mutants) == 1
-    assert mutants[0]["status"] == "ERROR"
-    assert mutants[0]["exit_code"] != 0
+    # Both line 2 (BOOL_CONST_FLIP) and line 4 (GUARD_NEGATE) trigger ImportError on module load
+    assert len(mutants) == 2
+    assert [m["operator"] for m in mutants] == ["BOOL_CONST_FLIP", "GUARD_NEGATE"]
+    assert all(m["status"] == "ERROR" for m in mutants)
+    assert all(m["exit_code"] != 0 for m in mutants)
     assert "broken module load" in mutants[0]["output_tail"]
     assert "[POSSIBLE]" in mutants[0]["classification_note"]
-    assert data["metrics"]["error_mutants"] == 1
+    assert data["metrics"]["error_mutants"] == 2
     assert data["metrics"]["killed_mutants"] == 0
     assert data["metrics"]["mutation_score"] == 0.0
     assert data["mutation_meta"]["inconclusive_mutation"] is True

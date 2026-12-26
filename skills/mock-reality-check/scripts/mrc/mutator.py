@@ -17,9 +17,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .discover import IGNORE_DIRS, RepoLayout
+from .discover import IGNORE_DIRS, RepoLayout, safe_rel_posix
 from .models import Finding, MutantOutcome
-from .ts_indexer import compute_ts_string_spans, in_ts_spans, strip_ts_comments
+from .ts_lexer import compute_ts_string_spans, in_ts_spans, strip_ts_comments
 
 # Cross-platform minimal environment variable allowlist (matched case-insensitively).
 DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
@@ -56,7 +56,7 @@ from pathlib import Path
 def pytest_sessionfinish(session, exitstatus):
     errors = []
     checked = []
-    original_files = {Path(p) for p in ORIGINAL_FILES}
+    original_files = {Path(p).resolve() for p in ORIGINAL_FILES}
     for name, module in list(sys.modules.items()):
         origin = getattr(module, "__file__", None)
         if not isinstance(origin, str):
@@ -65,7 +65,7 @@ def pytest_sessionfinish(session, exitstatus):
         expected = EXPECTED_MODULES.get(name)
         if expected:
             checked.append(name)
-            if actual not in [Path(p) for p in expected]:
+            if actual not in {Path(p).resolve() for p in expected}:
                 errors.append(f"{name}: 目标模块未从工作副本的对应文件导入")
         elif actual in original_files:
             errors.append(f"{name}: 模块仍从原仓库导入")
@@ -121,9 +121,69 @@ def _tail_output(stdout: str, stderr: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -
     return prefix + combined[-(limit - len(prefix)) :]
 
 
+def _is_pytest_command(cmd: list[str]) -> bool:
+    """Return True only when the command actually invokes pytest (executable or `-m pytest`), not substring matches."""
+    if not cmd:
+        return False
+    exe = Path(cmd[0]).name.lower()
+    if exe in ("pytest", "pytest.exe", "py.test", "py.test.exe"):
+        return True
+    for i, part in enumerate(cmd[:-1]):
+        if part == "-m" and cmd[i + 1].lower() in ("pytest", "py.test"):
+            return True
+    return False
+
+
+def _split_custom_cmd(custom_cmd: str, *, is_windows: bool | None = None) -> list[str]:
+    """Split a custom command string, handling Windows quotes & mid-token `--opt="val space"` properly."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win:
+        return shlex.split(custom_cmd, posix=True)
+    args: list[str] = []
+    cur: list[str] = []
+    in_quote: str | None = None
+    has_token = False
+    i = 0
+    n = len(custom_cmd)
+    while i < n:
+        ch = custom_cmd[i]
+        if in_quote is not None:
+            if in_quote == '"' and ch == "\\" and i + 1 < n and custom_cmd[i + 1] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+                i += 1
+                continue
+            cur.append(ch)
+            i += 1
+            continue
+        if ch.isspace():
+            if has_token:
+                args.append("".join(cur))
+                cur = []
+                has_token = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            has_token = True
+            i += 1
+            continue
+        cur.append(ch)
+        has_token = True
+        i += 1
+    if in_quote is not None:
+        raise ValueError(f"命令行参数存在未闭合引号：{custom_cmd!r}")
+    if has_token:
+        args.append("".join(cur))
+    return args
+
+
 def _classify_mutant_failure(returncode: int, output: str, cmd: list[str]) -> tuple[str, str]:
     """Heuristically separate test assertion failures (KILLED) from collection/compile/OOM/infra errors (ERROR)."""
-    is_pytest = any("pytest" in part.lower() for part in cmd)
+    is_pytest = _is_pytest_command(cmd)
     if is_pytest and returncode in (2, 3, 4, 5):
         return "ERROR", f"[POSSIBLE] heuristic: pytest exit={returncode} indicates collection/usage/internal error"
     if _INFRA_ERROR_RE.search(output):
@@ -258,7 +318,7 @@ def run_micro_mutations(
     root = layout.root
     sources = target_files if target_files else (layout.py_sources + layout.ts_sources)
     if changed_lines is not None and not target_files:
-        sources = [p for p in sources if p.resolve().relative_to(root).as_posix() in changed_lines]
+        sources = [p for p in sources if safe_rel_posix(root, p) in changed_lines]
 
     # When target_files is omitted on a mixed Py+TS repo, align auto-discovered sources with the detected runner
     # instead of raising an explicit-mixed-target error.
@@ -268,18 +328,18 @@ def run_micro_mutations(
         has_ts_src = any(p.suffix in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs") for p in sources)
         if has_py_src and has_ts_src:
             auto_cmd = _resolve_test_command(layout, test_files, None, target_files=None)
-            if auto_cmd and any("pytest" in part.lower() for part in auto_cmd):
-                skipped_other_lang = [p.resolve().relative_to(root).as_posix() for p in sources if p.suffix != ".py"]
+            if auto_cmd and _is_pytest_command(auto_cmd):
+                skipped_other_lang = [safe_rel_posix(root, p) for p in sources if p.suffix != ".py"]
                 sources = [p for p in sources if p.suffix == ".py"]
             elif auto_cmd:
-                skipped_other_lang = [p.resolve().relative_to(root).as_posix() for p in sources if p.suffix == ".py"]
+                skipped_other_lang = [safe_rel_posix(root, p) for p in sources if p.suffix == ".py"]
                 sources = [p for p in sources if p.suffix != ".py"]
 
-    sorted_sources = sorted(sources, key=lambda p: p.resolve().relative_to(root).as_posix())
+    sorted_sources = sorted(sources, key=lambda p: safe_rel_posix(root, p))
     per_file_cands: list[list[CandidateMutant]] = []
     total_candidates = 0
     for src_path in sorted_sources:
-        rel = src_path.resolve().relative_to(root).as_posix()
+        rel = safe_rel_posix(root, src_path)
         line_filter = changed_lines.get(rel) if changed_lines is not None else None
         file_cands: list[CandidateMutant] = []
         if src_path.suffix == ".py":
@@ -511,10 +571,15 @@ def _safe_cleanup_sandbox(run_sandbox: Path, junctions: list[Path]) -> None:
     """先摘除已记录的目录链接，再清理工作副本；这不构成不可信测试隔离。"""
     for jpath in junctions:
         try:
-            if jpath.exists() or jpath.is_symlink():
+            if os.name != "nt" and jpath.is_symlink():
+                jpath.unlink()
+            elif jpath.exists() or jpath.is_symlink():
                 os.rmdir(jpath)
         except OSError:
-            pass
+            try:
+                jpath.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _on_rm_error(func, fpath, _exc_info):
         try:
@@ -545,11 +610,20 @@ def _copy_repo_to_sandbox(
     skipped_paths: list[str] = []
     dotenv_skipped: list[str] = []
 
+    def _logical_rel(p: Path) -> str:
+        try:
+            return p.relative_to(src_root).as_posix()
+        except ValueError:
+            try:
+                return p.relative_to(src_resolved).as_posix()
+            except ValueError:
+                return p.name
+
     def _copy_function(src: str, dst: str) -> None:
         # Never hardlink files: always copy so in-place writes in tests cannot mutate original repo.
         try:
             if os.path.getsize(src) > MAX_SINGLE_COPY_BYTES:
-                rel = Path(src).resolve().relative_to(src_resolved).as_posix()
+                rel = _logical_rel(Path(src))
                 skipped_paths.append(f"{rel} (>50MB)")
                 return
         except OSError:
@@ -557,41 +631,72 @@ def _copy_repo_to_sandbox(
         shutil.copy2(src, dst)
 
     def _ignore(cur_dir: str, names: list[str]) -> set[str]:
-        cur_path = Path(cur_dir).resolve()
+        cur_logical = Path(cur_dir)
+        try:
+            cur_resolved = cur_logical.resolve()
+        except (OSError, RuntimeError):
+            cur_resolved = cur_logical
         ignored: set[str] = set()
         for n in names:
+            entry = cur_logical / n
+            rel = _logical_rel(entry)
             if n.startswith(".mrc"):
                 ignored.add(n)
                 continue
+            if entry.is_symlink():
+                try:
+                    target_res = entry.resolve(strict=True)
+                except (OSError, RuntimeError):
+                    skipped_paths.append(f"{rel} (dangling/cyclic symlink skipped)")
+                    ignored.add(n)
+                    continue
+                if not target_res.is_relative_to(src_resolved):
+                    skipped_paths.append(f"{rel} (external symlink skipped)")
+                    ignored.add(n)
+                    continue
+                if target_res.is_dir() and cur_resolved.is_relative_to(target_res):
+                    skipped_paths.append(f"{rel} (cyclic symlink skipped)")
+                    ignored.add(n)
+                    continue
             if n == ".sandbox":
-                target_p = (cur_path / n).resolve()
+                try:
+                    target_p = entry.resolve()
+                except (OSError, RuntimeError):
+                    target_p = entry
                 if sandbox_resolved is None or target_p != sandbox_resolved:
-                    rel = target_p.relative_to(src_resolved).as_posix()
                     skipped_paths.append(f"{rel} (.sandbox dir skipped)")
                 ignored.add(n)
                 continue
-            if sandbox_resolved is not None and (cur_path / n).resolve() == sandbox_resolved:
-                ignored.add(n)
-                continue
+            if sandbox_resolved is not None:
+                try:
+                    if entry.resolve() == sandbox_resolved:
+                        ignored.add(n)
+                        continue
+                except (OSError, RuntimeError):
+                    pass
             if n in IGNORE_DIRS:
                 # When no_share=True (default), copy root node_modules instead of linking it.
-                if no_share and cur_path == src_resolved and n == "node_modules":
+                if no_share and cur_resolved == src_resolved and n == "node_modules":
                     continue
-                if n == "node_modules" and cur_path != src_resolved:
-                    rel = (cur_path / n).relative_to(src_resolved).as_posix()
+                if n == "node_modules" and cur_resolved != src_resolved:
                     skipped_paths.append(f"{rel} (nested node_modules skipped)")
                 ignored.add(n)
                 continue
-            if not copy_dotenv and _is_dotenv_file(n) and (cur_path / n).is_file():
-                rel = (cur_path / n).relative_to(src_resolved).as_posix()
+            if not copy_dotenv and _is_dotenv_file(n) and entry.is_file():
                 dotenv_skipped.append(rel)
                 ignored.add(n)
                 continue
-            if not no_share and cur_path == src_resolved and n in SHARED_CACHE_DIRS:
+            if not no_share and cur_resolved == src_resolved and n in SHARED_CACHE_DIRS:
                 ignored.add(n)
         return ignored
 
-    shutil.copytree(src_root, dst_root, ignore=_ignore, copy_function=_copy_function)
+    shutil.copytree(
+        src_root,
+        dst_root,
+        symlinks=(os.name != "nt"),
+        ignore=_ignore,
+        copy_function=_copy_function,
+    )
 
     if not no_share:
         for link_dir_name in SHARED_CACHE_DIRS:
@@ -662,7 +767,7 @@ def _prepare_python_imports(
     root, work = layout.root.resolve(), work.resolve()
     source_roots = {Path("src"), Path("lib")}
     for source in layout.py_sources:
-        parts = source.resolve().relative_to(root).parts[:-1]
+        parts = tuple(safe_rel_posix(root, source).split("/")[:-1])
         for index, part in enumerate(parts):
             if part in ("src", "lib"):
                 source_roots.add(Path(*parts[:index + 1]))
@@ -676,7 +781,7 @@ def _prepare_python_imports(
         remapped = work / original.relative_to(root) if original.is_relative_to(root) else original
         paths.append(str(remapped))
     env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
-    if not any("pytest" in part.lower() for part in cmd):
+    if not _is_pytest_command(cmd):
         return None
 
     expected: dict[str, list[str]] = {}
@@ -744,9 +849,9 @@ def _resolve_test_command(
     target_files: list[Path] | None = None,
 ) -> list[str] | None:
     if custom_cmd:
-        return shlex.split(custom_cmd, posix=(os.name != "nt"))
+        return _split_custom_cmd(custom_cmd)
 
-    rel_tests = [p.resolve().relative_to(layout.root).as_posix() for p in test_files] if test_files else []
+    rel_tests = [safe_rel_posix(layout.root, p) for p in test_files] if test_files else []
     ts_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
     # Detect mixed-language explicit targets/tests without --cmd
@@ -782,6 +887,57 @@ def _resolve_test_command(
     return _py_cmd() or _ts_cmd()
 
 
+_OP_PRIORITY: dict[str, int] = {
+    "COND_FLIP": 1,
+    "LOGIC_OP_FLIP": 2,
+    "ARITH_OP_FLIP": 3,
+    "BOOL_CONST_FLIP": 4,
+    "GUARD_NEGATE": 5,
+    "RETURN_SABOTAGE": 6,
+}
+
+
+def _is_non_numeric_operand(expr: ast.expr) -> bool:
+    if isinstance(expr, (ast.JoinedStr, ast.List, ast.Tuple)):
+        return True
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, (str, bytes)):
+        return True
+    return False
+
+
+def _is_zero_constant(expr: ast.expr) -> bool:
+    return (
+        isinstance(expr, ast.Constant)
+        and isinstance(expr.value, (int, float))
+        and not isinstance(expr.value, bool)
+        and expr.value == 0
+    )
+
+
+def _should_mutate_binop(node: ast.BinOp) -> bool:
+    if isinstance(node.op, ast.Add):
+        return not (_is_non_numeric_operand(node.left) or _is_non_numeric_operand(node.right))
+    if isinstance(node.op, ast.Mult):
+        if _is_non_numeric_operand(node.left) or _is_non_numeric_operand(node.right):
+            return False
+        return not (_is_zero_constant(node.left) or _is_zero_constant(node.right))
+    if isinstance(node.op, ast.Mod):
+        # Skip old-style `"%s" % val` string formatting
+        if isinstance(node.left, ast.JoinedStr):
+            return False
+        if isinstance(node.left, ast.Constant) and isinstance(node.left.value, (str, bytes)):
+            return False
+        return True
+    if isinstance(node.op, ast.Div):
+        # Skip `path / "sub"` pathlib joins
+        if isinstance(node.right, ast.JoinedStr):
+            return False
+        if isinstance(node.right, ast.Constant) and isinstance(node.right.value, str):
+            return False
+        return True
+    return isinstance(node.op, (ast.Sub, ast.FloorDiv))
+
+
 def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
     raw, _ = _decode_source_bytes(src_path.read_bytes())
     try:
@@ -803,6 +959,15 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
                         skip_lines.add(sub.lineno)
 
     for node in ast.walk(tree):
+        # For `ast.If`, check only `node.test` single-line span (entire `if` block spans multiple lines).
+        if isinstance(node, ast.If):
+            t_start = getattr(node.test, "lineno", None)
+            t_end = getattr(node.test, "end_lineno", t_start)
+            if t_start and t_start == t_end and t_start not in skip_lines:
+                if line_filter is None or t_start in line_filter:
+                    line_ops.setdefault(t_start, []).append((node, "GUARD_NEGATE"))
+            continue
+
         lineno = getattr(node, "lineno", None)
         end_lineno = getattr(node, "end_lineno", lineno)
         if not lineno or lineno != end_lineno or lineno in skip_lines:
@@ -814,12 +979,8 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
             line_ops.setdefault(lineno, []).append((node, "COND_FLIP"))
         elif isinstance(node, ast.BoolOp):
             line_ops.setdefault(lineno, []).append((node, "LOGIC_OP_FLIP"))
-        elif isinstance(node, ast.If):
-            line_ops.setdefault(lineno, []).append((node, "GUARD_NEGATE"))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
-            # Skip string literal concatenation
-            if not (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)):
-                line_ops.setdefault(lineno, []).append((node, "ARITH_OP_FLIP"))
+        elif isinstance(node, ast.BinOp) and _should_mutate_binop(node):
+            line_ops.setdefault(lineno, []).append((node, "ARITH_OP_FLIP"))
         elif isinstance(node, ast.Return) and node.value is not None:
             if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
                 line_ops.setdefault(lineno, []).append((node, "BOOL_CONST_FLIP"))
@@ -834,7 +995,8 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
         stripped = orig.strip()
         if not stripped or stripped.startswith(("#", "@", "logger.", "logging.", "print(")):
             continue
-        for node, op in line_ops[lineno]:
+        prioritized = sorted(line_ops[lineno], key=lambda item: _OP_PRIORITY.get(item[1], 99))
+        for node, op in prioritized:
             mut_line = _apply_py_node_mutation(orig, node, op)
             if not mut_line or mut_line == orig or (lineno, mut_line) in seen:
                 continue
@@ -867,38 +1029,62 @@ def _apply_py_node_mutation(line: str, node: ast.AST, op: str) -> str | None:
     def column(offset: int) -> int:
         return len(encoded[:offset].decode("utf-8"))
 
-    def replace_value(value: ast.AST, replacement: str) -> str:
-        start, end = column(value.col_offset), column(value.end_col_offset)
+    def replace_value(value: ast.AST, replacement: str) -> str | None:
+        c_start = getattr(value, "col_offset", None)
+        c_end = getattr(value, "end_col_offset", None)
+        if c_start is None or c_end is None:
+            return None
+        start, end = column(c_start), column(c_end)
         return line[:start] + replacement + line[end:]
 
     if isinstance(node, ast.Return):
-        replacement = str(not node.value.value) if op == "BOOL_CONST_FLIP" else "None"
+        if node.value is None:
+            return None
+        if op == "BOOL_CONST_FLIP" and isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
+            replacement = str(not node.value.value)
+        else:
+            replacement = "None"
         return replace_value(node.value, replacement)
     if isinstance(node, ast.If):
-        start, end = column(node.test.col_offset), column(node.test.end_col_offset)
+        c_start = getattr(node.test, "col_offset", None)
+        c_end = getattr(node.test, "end_col_offset", None)
+        if c_start is None or c_end is None:
+            return None
+        start, end = column(c_start), column(c_end)
         return replace_value(node.test, f"not ({line[start:end]})")
 
     if isinstance(node, ast.Compare):
         left, right, operator = node.left, node.comparators[0], node.ops[0]
-        replacements = {
+        replacements: dict[type[ast.AST], tuple[str, str]] = {
             ast.Eq: ("==", "!="), ast.NotEq: ("!=", "=="),
             ast.GtE: (">=", "<"), ast.LtE: ("<=", ">"),
             ast.Gt: (">", "<="), ast.Lt: ("<", ">="),
             ast.Is: (r"\bis\b", "is not"), ast.IsNot: (r"\bis\s+not\b", "is"),
-            ast.NotIn: (r"\bnot\s+in\b", "in"),
+            ast.In: (r"\bin\b", "not in"), ast.NotIn: (r"\bnot\s+in\b", "in"),
         }
     elif isinstance(node, ast.BoolOp):
         left, right, operator = node.values[0], node.values[1], node.op
         replacements = {ast.And: (r"\band\b", "or"), ast.Or: (r"\bor\b", "and")}
     elif isinstance(node, ast.BinOp):
         left, right, operator = node.left, node.right, node.op
-        replacements = {ast.Add: (r"\+", "-"), ast.Sub: ("-", "+"), ast.Mult: (r"\*", "//")}
+        replacements = {
+            ast.Add: (r"\+", "-"),
+            ast.Sub: ("-", "+"),
+            ast.Mult: (r"\*", "+"),
+            ast.Div: ("/", "*"),
+            ast.FloorDiv: ("//", "*"),
+            ast.Mod: ("%", "//"),
+        }
     else:
         return None
     if type(operator) not in replacements:
         return None
     pattern, replacement = replacements[type(operator)]
-    start, end = column(left.end_col_offset), column(right.col_offset)
+    c_start = getattr(left, "end_col_offset", None)
+    c_end = getattr(right, "col_offset", None)
+    if c_start is None or c_end is None:
+        return None
+    start, end = column(c_start), column(c_end)
     match = re.search(pattern, line[start:end])
     if match:
         return line[:start + match.start()] + replacement + line[start + match.end():]
@@ -910,8 +1096,9 @@ def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
     raw_lf = raw.replace("\r\n", "\n").replace("\r", "\n")
     clean = strip_ts_comments(raw_lf)
     str_spans = compute_ts_string_spans(clean)
-    orig_lines = raw_lf.splitlines()
-    clean_lines = clean.splitlines()
+    # Use `.split("\n")` rather than `.splitlines()` so U+2028/U+2029/FF in strings never desync line offsets
+    orig_lines = raw_lf.split("\n")
+    clean_lines = clean.split("\n")
 
     # Precompute line start offsets in `clean` to map line-local positions to file offsets
     line_offsets: list[int] = []

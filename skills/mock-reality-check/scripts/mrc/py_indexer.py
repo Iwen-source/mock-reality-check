@@ -6,7 +6,7 @@ import ast
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .discover import py_module_names
+from .discover import py_module_names, safe_rel_posix
 from .models import FieldSpec, FuncSpec, ParamSpec, SchemaSpec
 
 SCHEMA_BASES = {"BaseModel", "TypedDict", "NamedTuple", "SQLModel", "Struct"}
@@ -54,10 +54,10 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
             src = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(path))
         except SyntaxError:
-            rel_err = path.resolve().relative_to(root.resolve()).as_posix()
+            rel_err = safe_rel_posix(root, path)
             idx.parse_failed_files.append(rel_err)
             continue
-        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        rel = safe_rel_posix(root, path)
         mod_names = py_module_names(root, path)
         for m in mod_names:
             idx.known_modules.add(m)
@@ -116,6 +116,10 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
 
                 for item in node.body:
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        for m in mod_names:
+                            idx.classes[f"{m}.{node.name}"].add(item.name)
+                        if _is_property_accessor(item):
+                            continue
                         mspec = _extract_func_spec(
                             item,
                             f"{primary_mod}.{node.name}",
@@ -124,7 +128,6 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                         )
                         for m in mod_names:
                             idx.functions[f"{m}.{node.name}.{item.name}"] = mspec
-                            idx.classes[f"{m}.{node.name}"].add(item.name)
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
@@ -135,24 +138,33 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                     idx.module_symbols[m][node.target.id] = f"{primary_mod}.{node.target.id}"
 
     # Pass 2: Link `from X import Y` aliases so `@patch("consumer_mod.Y")` resolves to `X.Y`'s FuncSpec
-    for _ in range(2):
+    for _ in range(16):
+        changed_imports = False
         for mod_names, as_name, from_mod, orig_name in raw_imports:
             target_qname = f"{from_mod}.{orig_name}" if from_mod else orig_name
             if from_mod in idx.module_symbols and orig_name in idx.module_symbols[from_mod]:
                 target_qname = idx.module_symbols[from_mod][orig_name]
             for m in mod_names:
-                idx.module_symbols[m][as_name] = target_qname
-                if target_qname in idx.functions:
-                    idx.functions.setdefault(f"{m}.{as_name}", idx.functions[target_qname])
+                if idx.module_symbols[m].get(as_name) != target_qname:
+                    idx.module_symbols[m][as_name] = target_qname
+                    changed_imports = True
+                if target_qname in idx.functions and f"{m}.{as_name}" not in idx.functions:
+                    idx.functions[f"{m}.{as_name}"] = idx.functions[target_qname]
+                    changed_imports = True
                 if target_qname in idx.classes:
-                    idx.classes.setdefault(f"{m}.{as_name}", idx.classes[target_qname])
+                    if f"{m}.{as_name}" not in idx.classes:
+                        idx.classes[f"{m}.{as_name}"] = idx.classes[target_qname]
+                        changed_imports = True
                     for method_name in idx.classes[target_qname]:
                         orig_method = idx.functions.get(f"{target_qname}.{method_name}")
-                        if orig_method:
-                            idx.functions.setdefault(f"{m}.{as_name}.{method_name}", orig_method)
+                        if orig_method and f"{m}.{as_name}.{method_name}" not in idx.functions:
+                            idx.functions[f"{m}.{as_name}.{method_name}"] = orig_method
+                            changed_imports = True
+        if not changed_imports:
+            break
 
-    # Pass 3: Merge inherited schema fields from resolved base classes (supports multi-level inheritance)
-    for _ in range(3):
+    # Pass 3: Merge inherited schema fields from resolved base classes (supports multi-level inheritance & Python MRO)
+    for _ in range(16):
         changed_any = False
         for cls_qname, (mod_names, base_exprs) in raw_class_bases.items():
             primary_mod = mod_names[-1]
@@ -178,7 +190,8 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                     idx.schemas[f"{m}.{node.name}"] = child_schema
                 changed_any = True
             merged_fields: dict[str, FieldSpec] = {}
-            for bs in resolved_base_schemas:
+            # Python MRO: leftmost base class takes precedence over rightmost base classes
+            for bs in reversed(resolved_base_schemas):
                 merged_fields.update(bs.fields)
             merged_fields.update(child_schema.fields)
             if merged_fields != child_schema.fields:
@@ -186,6 +199,42 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
                 changed_any = True
         if not changed_any:
             break
+
+    # Pass 4: Pre-resolve module-qualified schema references in FuncSpec.return_schema & SchemaSpec.fields
+    seen_funcs: set[int] = set()
+    for fspec in idx.functions.values():
+        if id(fspec) in seen_funcs:
+            continue
+        seen_funcs.add(id(fspec))
+        if fspec.return_schema:
+            owner_mod = _func_owner_module(fspec.module_key, idx.known_modules)
+            if owner_mod:
+                fspec.return_schema = _qualify_schema_ref(fspec.return_schema, owner_mod, idx)
+
+    seen_schemas: set[int] = set()
+    for schema in idx.schemas.values():
+        if id(schema) in seen_schemas:
+            continue
+        seen_schemas.add(id(schema))
+        owner_mod = schema.qualified_name.rsplit(".", 1)[0] if "." in schema.qualified_name else ""
+        if not owner_mod:
+            continue
+        updated_fields: dict[str, FieldSpec] = {}
+        changed_f = False
+        for fname, fspec_field in schema.fields.items():
+            resolved_tag = _qualify_schema_ref(fspec_field.type_tag, owner_mod, idx)
+            if resolved_tag != fspec_field.type_tag:
+                updated_fields[fname] = FieldSpec(
+                    name=fspec_field.name,
+                    type_tag=resolved_tag,
+                    required=fspec_field.required,
+                    literals=fspec_field.literals,
+                )
+                changed_f = True
+            else:
+                updated_fields[fname] = fspec_field
+        if changed_f:
+            schema.fields = updated_fields
 
     # Register unambiguous short schema names only; record ambiguous collisions
     for sname, owners in short_schema_owners.items():
@@ -266,10 +315,52 @@ def _has_decorator(node: ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef, 
     return False
 
 
+def _func_owner_module(module_key: str, known_modules: set[str]) -> str | None:
+    if module_key in known_modules:
+        return module_key
+    if "." in module_key:
+        parent = module_key.rsplit(".", 1)[0]
+        if parent in known_modules:
+            return parent
+    return None
+
+
+def _qualify_schema_ref(ref: str, cur_mod: str, idx: PyRepoIndex) -> str:
+    """Resolve module-qualified or imported schema names (e.g. `models.User|none` -> `pkg.models.User|none`)."""
+    parts = [p.strip() for p in ref.split("|") if p.strip()]
+    resolved_parts: list[str] = []
+    for part in parts:
+        if part == "none" or part in PRIMITIVE_MAP.values() or part == "literal":
+            resolved_parts.append(part)
+            continue
+        bs = _resolve_base_schema(part, cur_mod, idx)
+        if bs is not None:
+            resolved_parts.append(bs.qualified_name)
+        else:
+            resolved_parts.append(part)
+    return "|".join(resolved_parts)
+
+
+def _is_property_accessor(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    for dec in node.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        if isinstance(target, ast.Name) and target.id in ("property", "cached_property"):
+            return True
+        if isinstance(target, ast.Attribute) and target.attr in ("property", "cached_property", "setter", "deleter", "getter"):
+            return True
+    return False
+
+
 def _is_classvar_annotation(ann: ast.expr) -> bool:
     if isinstance(ann, ast.Subscript):
         return _expr_short_name(ann.value) == "ClassVar"
     return _expr_short_name(ann) == "ClassVar"
+
+
+def _is_initvar_annotation(ann: ast.expr) -> bool:
+    if isinstance(ann, ast.Subscript):
+        return _expr_short_name(ann.value) == "InitVar"
+    return _expr_short_name(ann) == "InitVar"
 
 
 def _try_extract_class_schema(
@@ -298,10 +389,10 @@ def _try_extract_class_schema(
             fname = stmt.target.id
             if fname.startswith("_"):
                 continue
-            if _is_classvar_annotation(stmt.annotation):
+            if _is_classvar_annotation(stmt.annotation) or _is_initvar_annotation(stmt.annotation):
                 continue
             tag, allows_none, literals, explicit_req = _parse_type_annotation(stmt.annotation)
-            has_default = stmt.value is not None and not _is_pydantic_required_field(stmt.value)
+            has_default = stmt.value is not None and not _is_required_field_descriptor(stmt.value)
             if is_typed_dict:
                 if explicit_req is not None:
                     req = explicit_req
@@ -328,23 +419,38 @@ def _try_extract_class_schema(
     )
 
 
-def _is_pydantic_required_field(val: ast.expr) -> bool:
-    """Detect `Field(...)` without default / default_factory (which means required in Pydantic)."""
+def _is_required_field_descriptor(val: ast.expr) -> bool:
+    """Detect Pydantic `Field(...)` or dataclasses `field(...)` without default / default_factory."""
     if not isinstance(val, ast.Call):
         return False
     fn = _expr_short_name(val.func)
-    if fn != "Field":
-        return False
-    if val.args:
-        first = val.args[0]
-        return isinstance(first, ast.Constant) and first.value is Ellipsis
-    kw_names = {kw.arg for kw in val.keywords if kw.arg}
-    if "default" in kw_names:
-        for kw in val.keywords:
-            if kw.arg == "default" and isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis:
-                return True
-        return False
-    return "default_factory" not in kw_names
+    if fn == "Field":
+        if val.args:
+            first = val.args[0]
+            return isinstance(first, ast.Constant) and first.value is Ellipsis
+        kw_names = {kw.arg for kw in val.keywords if kw.arg}
+        if "default" in kw_names:
+            for kw in val.keywords:
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis:
+                    return True
+            return False
+        return "default_factory" not in kw_names
+    if fn == "field":
+        if val.args:
+            return False
+        kw_names = {kw.arg for kw in val.keywords if kw.arg}
+        if "default" in kw_names:
+            for kw in val.keywords:
+                if kw.arg == "default" and _expr_short_name(kw.value) == "MISSING":
+                    return True
+            return False
+        if "default_factory" in kw_names:
+            for kw in val.keywords:
+                if kw.arg == "default_factory" and _expr_short_name(kw.value) == "MISSING":
+                    return True
+            return False
+        return True
+    return False
 
 
 def _extract_func_spec(
@@ -376,7 +482,7 @@ def _extract_func_spec(
     if args.kwarg:
         params.append(ParamSpec(name=args.kwarg.arg, kind="kwarg", has_default=True))
 
-    ret_schema, is_coll = _parse_return_annotation(node.returns)
+    ret_schema, is_coll, ret_allows_none = _parse_return_annotation(node.returns)
     inferred_keys = _extract_returned_dict_keys(node)
 
     return FuncSpec(
@@ -388,6 +494,7 @@ def _extract_func_spec(
         params=params,
         return_schema=ret_schema,
         return_is_collection=is_coll,
+        return_allows_none=ret_allows_none,
         inferred_dict_keys=inferred_keys,
         is_method=is_method,
     )
@@ -396,14 +503,19 @@ def _extract_func_spec(
 def _extract_returned_dict_keys(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
     """Collect consistent string literal keys from direct `return {...}` statements inside the function."""
     dict_returns: list[set[str]] = []
-    for child in ast.walk(func_node):
-        if child is not func_node and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    stack: list[ast.AST] = list(reversed(func_node.body))
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
-        if isinstance(child, ast.Return) and isinstance(child.value, ast.Dict):
-            if all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in child.value.keys if k is not None):
-                keys = {k.value for k in child.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+        if isinstance(cur, ast.Return) and isinstance(cur.value, ast.Dict):
+            if all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in cur.value.keys if k is not None):
+                keys = {k.value for k in cur.value.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
                 if keys:
                     dict_returns.append(keys)
+            continue
+        children = list(ast.iter_child_nodes(cur))
+        stack.extend(reversed(children))
     if not dict_returns:
         return set()
     # Intersection of non-error returns or union if single return site
@@ -413,46 +525,69 @@ def _extract_returned_dict_keys(func_node: ast.FunctionDef | ast.AsyncFunctionDe
     return common if common else set()
 
 
-def _parse_return_annotation(ann: ast.expr | None) -> tuple[str | None, bool]:
+def _parse_return_annotation(ann: ast.expr | None) -> tuple[str | None, bool, bool]:
+    """Return (return_schema, is_collection, allows_none)."""
     if ann is None:
-        return None, False
-    # Unwrap Awaitable[T] / Coroutine[..., T]
+        return None, False, False
+    # Unwrap Awaitable[T] / Coroutine[..., T] / Annotated[T, ...]
     if isinstance(ann, ast.Subscript):
         head = _expr_short_name(ann.value)
         if head in ("Awaitable", "Coroutine"):
             inner = _subscript_args(ann)[-1]
             return _parse_return_annotation(inner)
+        if head == "Annotated":
+            args = _subscript_args(ann)
+            if args:
+                return _parse_return_annotation(args[0])
         if head in ("list", "List", "Sequence", "Iterable", "set", "Set", "tuple", "Tuple"):
             args = _subscript_args(ann)
             if args and head not in ("tuple", "Tuple"):
                 tag, allows_none, _, _ = _parse_type_annotation(args[0])
-                if allows_none and tag != "any":
+                if allows_none and tag != "any" and "none" not in tag:
                     tag = f"{tag}|none"
-                return tag, True
-            return "list", True
+                return tag, True, False
+            return "list", True, False
         if head == "Optional":
             args = _subscript_args(ann)
             if args:
-                inner_schema, is_coll = _parse_return_annotation(args[0])
+                inner_schema, is_coll, _ = _parse_return_annotation(args[0])
                 if inner_schema and not is_coll:
-                    return f"{inner_schema}|none", False
-                return inner_schema, is_coll
+                    return (inner_schema if "none" in inner_schema else f"{inner_schema}|none"), False, True
+                return inner_schema, is_coll, True
+        if head == "Union":
+            args = _subscript_args(ann)
+            parsed = [_parse_return_annotation(a) for a in args]
+            has_none = any(s == "none" or an for s, _, an in parsed)
+            non_none = [(s, c) for s, c, _ in parsed if s != "none"]
+            if len(non_none) == 1:
+                inner_schema, is_coll = non_none[0]
+                if inner_schema and not is_coll and has_none and "none" not in inner_schema:
+                    return f"{inner_schema}|none", False, True
+                return inner_schema, is_coll, has_none
 
     # Handle `X | None`
     if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
-        left_s, left_c = _parse_return_annotation(ann.left)
-        right_s, right_c = _parse_return_annotation(ann.right)
+        left_s, left_c, left_n = _parse_return_annotation(ann.left)
+        right_s, right_c, right_n = _parse_return_annotation(ann.right)
         if right_s == "none" and left_s:
-            return (left_s if left_c else f"{left_s}|none"), left_c
+            if left_c:
+                return left_s, True, True
+            return (left_s if "none" in left_s else f"{left_s}|none"), False, True
         if left_s == "none" and right_s:
-            return (right_s if right_c else f"{right_s}|none"), right_c
+            if right_c:
+                return right_s, True, True
+            return (right_s if "none" in right_s else f"{right_s}|none"), False, True
+        if left_s and right_s and not left_c and not right_c:
+            allows_n = left_n or right_n
+            merged = "|".join(dict.fromkeys([*left_s.split("|"), *right_s.split("|")]))
+            return merged, False, allows_n
 
     tag, allows_none, _, _ = _parse_type_annotation(ann)
     if tag == "any":
-        return None, False
+        return None, False, allows_none
     if allows_none and "none" not in tag:
         tag = f"{tag}|none"
-    return tag, False
+    return tag, False, allows_none
 
 
 def _parse_type_annotation(ann: ast.expr | None) -> tuple[str, bool, tuple, bool | None]:
@@ -503,9 +638,13 @@ def _parse_type_annotation(ann: ast.expr | None) -> tuple[str, bool, tuple, bool
         if head == "Union" and sub_args:
             parsed = [_parse_type_annotation(a) for a in sub_args]
             allows_none = any(p[1] or p[0] == "none" for p in parsed)
-            tags = [p[0] for p in parsed if p[0] != "none"]
-            if len(tags) == 1:
-                return tags[0], allows_none, parsed[0][2], None
+            non_none = [p for p in parsed if p[0] != "none"]
+            if len(non_none) == 1:
+                return non_none[0][0], allows_none, non_none[0][2], None
+            if non_none and all(p[0] == "literal" for p in non_none):
+                merged_lits = tuple(lit for p in non_none for lit in p[2])
+                return "literal", allows_none, merged_lits, None
+            tags = list(dict.fromkeys(p[0] for p in non_none))
             return "|".join(tags) if tags else "any", allows_none, (), None
         if head == "Literal" and sub_args:
             lits = tuple(a.value for a in sub_args if isinstance(a, ast.Constant))

@@ -45,7 +45,8 @@ def test_py_bad_repo_passes_pytest_yet_mrc_catches_all_seven_rules(tmp_path: Pat
         "MRC004": 6,
         "MRC005": 1,
         "MRC006": 1,
-        "MRC007": 7,
+        # 8 surviving mutants including GUARD_NEGATE on `if coupon_code:` in billing/checkout.py:19
+        "MRC007": 8,
     }
     assert report_data["metrics"]["survived_mutants"] >= 1
     assert report_data["metrics"]["checked_mocks"] == (

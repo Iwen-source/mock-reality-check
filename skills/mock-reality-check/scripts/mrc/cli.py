@@ -9,12 +9,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__
-from .discover import RepoLayout, discover_repo, git_changed_lines
+from .discover import RepoLayout, discover_repo, git_changed_lines, safe_rel_posix
 from .models import AuditSummary, Finding
 from .mutator import BaselineFailureError, DEFAULT_MAX_MUTANT_TIMEOUT, run_micro_mutations
 from .py_auditor import audit_python_tests
 from .py_indexer import index_python_sources
-from .report import RULE_CATALOG, write_reports
+from .report import RULE_CATALOG, _md_code_span, write_reports
 from .ts_auditor import audit_ts_tests
 from .ts_indexer import index_ts_sources
 
@@ -173,8 +173,17 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         unknown_counts["parse_failed_files"] = len(parse_failed)
         unknown_counts["unknown_payloads"] = py_res.unknown_payloads + ts_res.unknown_payloads
         unknown_counts["unresolved_targets"] = py_res.unresolved_targets
-        unknown_counts["skipped_conftest_files"] = max(0, len(layout.py_conftests) - py_res.audited_conftest_files)
+        unknown_counts["skipped_conftest_files"] = max(
+            0,
+            len(layout.py_conftests) - py_res.audited_conftest_files - py_res.diff_skipped_conftest_files,
+        )
         unknown_counts["ts_unresolved_mocks"] = ts_res.ts_unresolved_mocks
+        if layout.skipped_external_symlinks:
+            unknown_counts["skipped_external_symlinks"] = len(layout.skipped_external_symlinks)
+            blindspots.append(
+                f"跳过 {len(layout.skipped_external_symlinks)} 个指向仓库外或悬空的符号链接："
+                f"{_md_code_span(', '.join(layout.skipped_external_symlinks[:10]))}"
+            )
         if py_idx.ambiguous_schemas or ts_idx.ambiguous_schemas:
             unknown_counts["ambiguous_schemas"] = len(py_idx.ambiguous_schemas) + len(ts_idx.ambiguous_schemas)
         if py_idx.unresolved_base_schemas:
@@ -323,14 +332,14 @@ def _detect_blindspots(layout: RepoLayout) -> list[str]:
     notes: list[str] = []
     for tfile in layout.py_tests:
         txt = tfile.read_text(encoding="utf-8", errors="replace")
-        rel = tfile.relative_to(layout.root).as_posix()
+        rel = safe_rel_posix(layout.root, tfile)
         if "responses.add(" in txt or "httpx_mock" in txt or "respx" in txt:
-            notes.append(f"`{rel}` 使用了第三方 HTTP 拦截器（responses/respx/httpx_mock），外部服务 URL 载荷需结合 OpenAPI 规范人工核对。")
+            notes.append(f"{_md_code_span(rel)} 使用了第三方 HTTP 拦截器（responses/respx/httpx_mock），外部服务 URL 载荷需结合 OpenAPI 规范人工核对。")
     for tfile in layout.ts_tests:
         txt = tfile.read_text(encoding="utf-8", errors="replace")
-        rel = tfile.relative_to(layout.root).as_posix()
+        rel = safe_rel_posix(layout.root, tfile)
         if "msw" in txt or "setupServer(" in txt:
-            notes.append(f"`{rel}` 使用了 MSW 网络层拦截，跨仓库后端接口契约请结合 OpenAPI Schema 核对。")
+            notes.append(f"{_md_code_span(rel)} 使用了 MSW 网络层拦截，跨仓库后端接口契约请结合 OpenAPI Schema 核对。")
     return notes
 
 
@@ -387,17 +396,30 @@ def _cmd_explain(args: argparse.Namespace) -> int:
         jpath = out_dir / "report.json"
         if not jpath.is_file():
             raise RuntimeError(f"未找到报告文件：{jpath}，请先运行 scan 或 verify。")
-        data = json.loads(jpath.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(jpath.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"报告文件读取或 JSON 解析失败（{jpath}）：{exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("findings"), list):
+            raise RuntimeError(f"报告文件格式无效（{jpath}）：缺少合法的顶层对象或 findings 列表。")
         fid = args.finding.upper()
-        match = next((f for f in data.get("findings", []) if f["finding_id"].upper() == fid), None)
+        match = next(
+            (
+                f
+                for f in data["findings"]
+                if isinstance(f, dict) and isinstance(f.get("finding_id"), str) and f["finding_id"].upper() == fid
+            ),
+            None,
+        )
         if not match:
             raise RuntimeError(f"报告中不存在问题编号：{fid}")
-        rule_info = RULE_CATALOG.get(match["rule_id"], {})
-        print(f"[{match['finding_id']}] [{match['severity']}] {match['rule_id']} - {match['title']}")
-        print(f"测试位置: {match['file']}:{match['line']} (用例: {match['test_name']})")
+        rule_id = str(match.get("rule_id") or "")
+        rule_info = RULE_CATALOG.get(rule_id, {})
+        print(f"[{match.get('finding_id', fid)}] [{match.get('severity', 'UNKNOWN')}] {rule_id} - {match.get('title', '')}")
+        print(f"测试位置: {match.get('file', '<unknown>')}:{match.get('line', 0)} (用例: {match.get('test_name', '<unknown>')})")
         if match.get("target_ref"):
             print(f"真实契约: {match['target_ref']}")
-        print(f"详细证据: {match['detail']}")
+        print(f"详细证据: {match.get('detail', '')}")
         print(f"修复建议: {match.get('fix_hint') or rule_info.get('remediation', '')}")
         return 0
 

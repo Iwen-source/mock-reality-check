@@ -102,7 +102,7 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "unknown_counts_by_level": {
                 "file_level": {
                     k: summary.unknown_counts[k]
-                    for k in ("parse_failed_files", "skipped_conftest_files", "star_import_files", "commonjs_exports_files", "reexport_from_files")
+                    for k in ("parse_failed_files", "skipped_conftest_files", "skipped_external_symlinks", "star_import_files", "commonjs_exports_files", "reexport_from_files")
                     if summary.unknown_counts.get(k, 0) > 0
                 },
                 "mock_level": {
@@ -148,7 +148,7 @@ def render_markdown(summary: AuditSummary) -> str:
     ]
     if summary.report_meta:
         rm = summary.report_meta
-        diff_part = f" | Diff 基线：`{rm['diff_ref']}`" if rm.get("diff_ref") else ""
+        diff_part = f" | Diff 基线：{_md_code_span(str(rm['diff_ref']))}" if rm.get("diff_ref") else ""
         lines.append(
             f"> 工具版本：`{rm.get('tool_version', 'unknown')}` | Schema：`{rm.get('schema_version', '1.1')}` | "
             f"命令：`{rm.get('command', '')}` | 生成时间：`{rm.get('generated_at', '')}`{diff_part}"
@@ -157,7 +157,7 @@ def render_markdown(summary: AuditSummary) -> str:
     lines.extend([
         "## 1. 扫描概览",
         "",
-        f"- 仓库：`{summary.repo}`",
+        f"- 仓库：{_md_code_span(summary.repo)}",
         f"- 索引业务源文件：`{summary.scanned_source_files}`（提取函数/方法 `{summary.indexed_functions}` 个，结构化契约 `{summary.indexed_schemas}` 个）",
         f"- 审计测试文件：`{summary.scanned_test_files}`（检查测试用例 `{summary.checked_tests}` 个，尝试检查 Mock 站点 `{summary.checked_mocks}` 处 / 成功解析契约 `{summary.resolved_mocks}` 处，未解析/未知项 `{summary.total_unknowns}` 处）",
         f"- 检出问题总数：`{len(summary.findings)}`（HIGH: `{high_cnt}`，MED: `{med_cnt}`）",
@@ -196,24 +196,24 @@ def render_markdown(summary: AuditSummary) -> str:
         lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。报告可能包含测试进程的原始输出尾部（已按 2KB 截断）。")
         passed_envs = summary.mutation_meta.get("passed_env_names") or []
         if passed_envs:
-            lines.append(f"- 透传环境变量名（仅名称，不含值）：`{', '.join(passed_envs)}`")
+            lines.append(f"- 透传环境变量名（仅名称，不含值）：{_md_code_span(', '.join(passed_envs))}")
         shared_dirs = summary.mutation_meta.get("shared_dirs") or []
         if shared_dirs:
-            lines.append(f"- 链接共享目录（测试写入会落回原仓库，默认不共享，由 `--share-deps` 开启）：`{', '.join(shared_dirs)}`")
+            lines.append(f"- 链接共享目录（测试写入会落回原仓库，默认不共享，由 `--share-deps` 开启）：{_md_code_span(', '.join(shared_dirs))}")
         else:
             lines.append("- 共享目录策略：默认全复制模式（不链接原仓库目录，不写回原仓库）。")
         dotenv_skipped = summary.mutation_meta.get("dotenv_skipped") or []
         if dotenv_skipped:
-            lines.append(f"- 默认排除的 `.env*` 文件：`{', '.join(dotenv_skipped)}`")
+            lines.append(f"- 默认排除的 `.env*` 文件：{_md_code_span(', '.join(dotenv_skipped))}")
         elif summary.mutation_meta.get("copy_dotenv"):
             lines.append("- 注意：已启用 `--copy-dotenv`，`.env*` 文件已复制到工作副本中。")
         skipped_paths = summary.mutation_meta.get("skipped_paths") or []
         if skipped_paths:
-            lines.append(f"- 工作副本中跳过的目录/文件：`{', '.join(skipped_paths)}`")
+            lines.append(f"- 工作副本中跳过的目录/文件：{_md_code_span(', '.join(skipped_paths))}")
         skipped_other_lang = summary.mutation_meta.get("skipped_other_lang_sources") or []
         if skipped_other_lang:
             lines.append(
-                f"- 混合仓库按探测运行器自动跳过的异语言源文件（不在本次变异覆盖内）：`{', '.join(skipped_other_lang)}`"
+                f"- 混合仓库按探测运行器自动跳过的异语言源文件（不在本次变异覆盖内）：{_md_code_span(', '.join(skipped_other_lang))}"
             )
 
     lines.extend(["", "## 2. 问题清单", ""])
@@ -226,9 +226,9 @@ def render_markdown(summary: AuditSummary) -> str:
     else:
         for f in summary.findings:
             cert_tag = "" if f.certainty == "DEFINITE" else " `[可能]`"
-            ref_part = f"（真实契约：`{f.target_ref}`）" if f.target_ref else ""
+            ref_part = f"（真实契约：{_md_code_span(f.target_ref)}）" if f.target_ref else ""
             lines.append(f"### [{f.finding_id}] [{f.severity}] `{f.rule_id}` {f.title}{cert_tag}")
-            lines.append(f"- 位置：`{f.file}:{f.line}`（测试：`{f.test_name}`）{ref_part}")
+            lines.append(f"- 位置：{_md_code_span(f'{f.file}:{f.line}')}（测试：{_md_code_span(f.test_name)}）{ref_part}")
             lines.append(f"- 证据：{f.detail}")
             if f.fix_hint:
                 lines.append(f"- 修复建议：{f.fix_hint}")
@@ -239,15 +239,16 @@ def render_markdown(summary: AuditSummary) -> str:
         for m in summary.mutants:
             orig_c = _md_code_span(m.original_line, escape_pipe=True)
             mut_c = _md_code_span(m.mutated_line, escape_pipe=True)
+            loc_c = _md_code_span(f"{m.file}:{m.line}", escape_pipe=True)
             ec_str = str(m.exit_code) if m.exit_code is not None else "-"
-            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | `{m.file}:{m.line}` | **{m.status}** | `{ec_str}` | {orig_c} | {mut_c} | {m.duration_ms}ms |")
+            lines.append(f"| `{m.mutant_id}` | `{m.operator}` | {loc_c} | **{m.status}** | `{ec_str}` | {orig_c} | {mut_c} | {m.duration_ms}ms |")
         lines.append("")
         detail_mutants = [m for m in summary.mutants if m.status in ("SURVIVED", "ERROR", "TIMEOUT") and (m.output_tail or m.classification_note)]
         if detail_mutants:
             lines.extend(["### 异常/存活变异体输出尾部", ""])
             for m in detail_mutants:
                 note_part = f"（{m.classification_note}）" if m.classification_note else ""
-                lines.append(f"#### `{m.mutant_id}` [{m.status}] `{m.file}:{m.line}`{note_part}")
+                lines.append(f"#### `{m.mutant_id}` [{m.status}] {_md_code_span(f'{m.file}:{m.line}')}{note_part}")
                 if m.output_tail:
                     lines.extend(_md_fenced_block(m.output_tail))
                 lines.append("")
@@ -258,6 +259,7 @@ def render_markdown(summary: AuditSummary) -> str:
             unk_labels = {
                 "parse_failed_files": "[文件级] 语法错误跳过的文件数",
                 "skipped_conftest_files": "[文件级] 跳过未审的 conftest.py 文件数",
+                "skipped_external_symlinks": "[文件级] 跳过的仓库外或悬空符号链接数",
                 "star_import_files": "[文件级] 含 `from ... import *` 的源文件数",
                 "commonjs_exports_files": "[文件级] 使用 CommonJS (`module.exports`/`exports.*`) 未索引的文件数",
                 "reexport_from_files": "[文件级] 使用 `export { ... } from` 重导出未链接函数体的文件数",

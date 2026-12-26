@@ -43,6 +43,7 @@ class FuncSpec:
     params: list[ParamSpec] = field(default_factory=list)
     return_schema: str | None = None  # Name or qualified_name of SchemaSpec, or primitive tag
     return_is_collection: bool = False
+    return_allows_none: bool = False
     inferred_dict_keys: set[str] = field(default_factory=set)
     is_method: bool = False
 
@@ -55,6 +56,22 @@ class PayloadValue:
     dict_entries: dict[str, PayloadValue] = field(default_factory=dict)
     list_items: list[PayloadValue] = field(default_factory=list)
     line: int = 0
+
+
+def count_nested_unknowns(payload: PayloadValue) -> int:
+    """Count unknown nested values inside dict/attr_bag/list payloads (excluding root itself)."""
+    cnt = 0
+    for val in payload.dict_entries.values():
+        if val.kind == "unknown":
+            cnt += 1
+        else:
+            cnt += count_nested_unknowns(val)
+    for item in payload.list_items:
+        if item.kind == "unknown":
+            cnt += 1
+        else:
+            cnt += count_nested_unknowns(item)
+    return cnt
 
 
 @dataclass

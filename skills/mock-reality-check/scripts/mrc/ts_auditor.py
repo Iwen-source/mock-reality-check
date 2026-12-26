@@ -8,19 +8,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .contract import check_call_against_signature, check_payload_against_func
-from .models import CallAssertion, Finding, FuncSpec, PayloadValue
-from .ts_indexer import (
-    TsRepoIndex,
-    _is_regex_start,
-    _skip_regex_literal,
+from .discover import safe_rel_posix
+from .models import CallAssertion, Finding, FuncSpec, PayloadValue, count_nested_unknowns
+from .ts_indexer import TsRepoIndex
+from .ts_lexer import (
     _split_top_level,
+    compute_ts_string_spans,
     extract_balanced,
+    in_ts_spans,
     strip_ts_comments,
 )
 
 IMPORT_NAMED_RE = re.compile(r"\bimport\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]")
 IMPORT_NS_RE = re.compile(r"\bimport\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^'\"]+)['\"]")
 IMPORT_DEFAULT_RE = re.compile(r"\bimport\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^'\"]+)['\"]")
+IMPORT_MIXED_NAMED_RE = re.compile(r"\bimport\s+([A-Za-z_$][\w$]*)\s*,\s*\{([^}]+)\}\s*from\s*['\"]([^'\"]+)['\"]")
+IMPORT_MIXED_NS_RE = re.compile(r"\bimport\s+([A-Za-z_$][\w$]*)\s*,\s*\*\s*as\s+([A-Za-z_$][\w$]*)\s+from\s*['\"]([^'\"]+)['\"]")
 VI_MOCK_RE = re.compile(r"\b(?:vi|jest)\.mock\s*\(\s*['\"]([^'\"]+)['\"]")
 SPY_ON_RE = re.compile(r"\b(?:vi|jest)\.spyOn\s*\(\s*([A-Za-z_$][\w$.]*)\s*,\s*['\"]([^'\"]+)['\"]\s*\)")
 MOCK_VALUE_CALL_RE = re.compile(
@@ -44,7 +47,7 @@ ARROW_OBJ_FACTORY_RE = re.compile(
 )
 FUNC_HELPER_RE = re.compile(r"\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{")
 ARROW_HELPER_RE = re.compile(r"\b(?:const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{")
-TEST_BLOCK_RE = re.compile(r"\b(?:it|test)(?:\.(?:only|skip|concurrent|each\([^)]*\)))?\s*\(\s*(['\"`])(.*?)\1\s*,")
+TEST_HEAD_RE = re.compile(r"\b(?:it|test)(?:\.(only|skip|concurrent|each))?\s*\(")
 
 
 @dataclass
@@ -59,39 +62,96 @@ class TsAuditResult:
     findings: list[Finding] = field(default_factory=list)
 
 
+def _read_tsconfig_chain(cfg_path: Path, visited: set[Path], depth: int = 0) -> tuple[str | None, dict[str, list[str]], Path]:
+    """Recursively read tsconfig/jsconfig following relative `extends` (max depth 8, cycle-safe)."""
+    if depth > 8:
+        return None, {}, cfg_path.parent
+    try:
+        resolved = cfg_path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None, {}, cfg_path.parent
+    if resolved in visited or not resolved.is_file():
+        return None, {}, cfg_path.parent
+    visited.add(resolved)
+    try:
+        clean_json = strip_ts_comments(resolved.read_text(encoding="utf-8", errors="replace"))
+        clean_json = re.sub(r",\s*([}\]])", r"\1", clean_json)
+        data = json.loads(clean_json)
+    except Exception:
+        return None, {}, resolved.parent
+    if not isinstance(data, dict):
+        return None, {}, resolved.parent
+
+    merged_base_url: str | None = None
+    merged_paths: dict[str, list[str]] = {}
+    base_dir = resolved.parent
+
+    extends_val = data.get("extends")
+    extends_list = extends_val if isinstance(extends_val, list) else ([extends_val] if isinstance(extends_val, str) else [])
+    for ext_ref in extends_list:
+        if not isinstance(ext_ref, str) or not ext_ref.strip():
+            continue
+        # Only follow relative file paths (skip npm package presets)
+        if not ext_ref.startswith("."):
+            continue
+        ext_cand = resolved.parent / ext_ref
+        if not ext_cand.is_file() and not ext_ref.endswith(".json"):
+            ext_cand = resolved.parent / f"{ext_ref}.json"
+        if ext_cand.is_file():
+            p_base, p_paths, p_dir = _read_tsconfig_chain(ext_cand, visited, depth + 1)
+            if p_base is not None:
+                merged_base_url = p_base
+                base_dir = p_dir
+            for k, v in p_paths.items():
+                merged_paths[k] = v
+
+    co = data.get("compilerOptions") or {}
+    if isinstance(co, dict):
+        if isinstance(co.get("baseUrl"), str) and co["baseUrl"].strip():
+            merged_base_url = co["baseUrl"].strip()
+            base_dir = resolved.parent
+        paths = co.get("paths")
+        if isinstance(paths, dict):
+            for pat, targets in paths.items():
+                if isinstance(targets, list):
+                    merged_paths[pat] = [t for t in targets if isinstance(t, str)]
+
+    return merged_base_url, merged_paths, base_dir
+
+
 def load_tsconfig_path_aliases(root: Path) -> list[tuple[str, list[str]]]:
-    """Read `compilerOptions.paths` from tsconfig.json / jsconfig.json into [(prefix, [target_prefixes])]."""
+    """Read `compilerOptions.paths` (including `extends` and exact aliases) into [(pattern, [target_paths])]."""
+    root_resolved = root.resolve()
     aliases: list[tuple[str, list[str]]] = []
+    seen_pats: set[str] = set()
     for cfg_name in ("tsconfig.json", "jsconfig.json"):
-        cfg_path = root / cfg_name
+        cfg_path = root_resolved / cfg_name
         if not cfg_path.is_file():
             continue
+        base_url_raw, paths, base_dir = _read_tsconfig_chain(cfg_path, set())
+        base_url = (base_url_raw or ".").strip("/")
         try:
-            clean_json = strip_ts_comments(cfg_path.read_text(encoding="utf-8", errors="replace"))
-            clean_json = re.sub(r",\s*([}\]])", r"\1", clean_json)
-            data = json.loads(clean_json)
-        except Exception:
-            continue
-        co = data.get("compilerOptions") or {}
-        base_url = (co.get("baseUrl") or ".").strip("/")
-        paths = co.get("paths") or {}
+            rel_base_dir = base_dir.resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            rel_base_dir = ""
+        if rel_base_dir == ".":
+            rel_base_dir = ""
+
         for pat, targets in paths.items():
-            if not isinstance(targets, list) or not pat.endswith("*"):
+            if not pat or pat in seen_pats:
                 continue
-            prefix = pat[:-1]
+            is_wild = pat.endswith("*")
             resolved_targets: list[str] = []
             for t in targets:
-                if not isinstance(t, str):
-                    continue
-                t_clean = t[:-1] if t.endswith("*") else t
+                t_clean = t[:-1] if (is_wild and t.endswith("*")) else t
                 t_clean = t_clean.lstrip("./")
-                if base_url and base_url != ".":
-                    full_t = f"{base_url}/{t_clean}".strip("/")
-                else:
-                    full_t = t_clean.strip("/")
+                parts = [p for p in (rel_base_dir, "" if base_url in ("", ".") else base_url, t_clean) if p]
+                full_t = "/".join(parts).strip("/")
                 resolved_targets.append(full_t)
-            aliases.append((prefix, resolved_targets))
-    # Note: do NOT blindly assume `@/` is internal when undeclared in tsconfig/jsconfig (P1-05).
+            if resolved_targets:
+                aliases.append((pat, resolved_targets))
+                seen_pats.add(pat)
+    # Note: do NOT blindly assume `@/` is internal when undeclared in tsconfig/jsconfig.
     return aliases
 
 
@@ -122,6 +182,7 @@ def audit_ts_tests(
         detail: str,
         target_ref: str | None = None,
         fix_hint: str = "",
+        line_range: tuple[int, int] | None = None,
     ) -> None:
         nonlocal seq
         if changed_lines is not None:
@@ -137,8 +198,13 @@ def audit_ts_tests(
                 if rel_file not in changed_lines:
                     return
                 allowed_lines = changed_lines[rel_file]
-                if allowed_lines and line not in allowed_lines:
-                    return
+                if allowed_lines:
+                    if line_range is not None:
+                        start_ln, end_ln = line_range
+                        if not any(start_ln <= ln <= end_ln for ln in allowed_lines):
+                            return
+                    elif line not in allowed_lines:
+                        return
         result.findings.append(
             Finding(
                 finding_id=f"F-{seq:03d}",
@@ -157,20 +223,17 @@ def audit_ts_tests(
         seq += 1
 
     for path in test_files:
-        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        rel = safe_rel_posix(root, path)
         if changed_lines is not None and rel not in changed_lines and not changed_source_files:
             continue
         raw = path.read_text(encoding="utf-8", errors="replace")
         clean = strip_ts_comments(raw)
+        str_spans = compute_ts_string_spans(clean)
 
         sym_map: dict[str, tuple[str, str]] = {}
         ns_map: dict[str, str] = {}
 
-        for m in IMPORT_NAMED_RE.finditer(clean):
-            spec_str, imp_path = m.group(1), m.group(2)
-            mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
-            if not mkey:
-                continue
+        def _register_named_specs(spec_str: str, mkey: str) -> None:
             for item in spec_str.split(","):
                 tok = item.replace("type ", "").strip()
                 if not tok:
@@ -181,13 +244,45 @@ def audit_ts_tests(
                 else:
                     sym_map[tok] = (mkey, tok)
 
+        for m in IMPORT_MIXED_NAMED_RE.finditer(clean):
+            if in_ts_spans(m.start(), str_spans):
+                continue
+            def_alias, spec_str, imp_path = m.group(1), m.group(2), m.group(3)
+            mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
+            if not mkey:
+                continue
+            sym_map[def_alias] = (mkey, "default")
+            _register_named_specs(spec_str, mkey)
+
+        for m in IMPORT_MIXED_NS_RE.finditer(clean):
+            if in_ts_spans(m.start(), str_spans):
+                continue
+            def_alias, ns_alias, imp_path = m.group(1), m.group(2), m.group(3)
+            mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
+            if mkey:
+                sym_map[def_alias] = (mkey, "default")
+                ns_map[ns_alias] = mkey
+
+        for m in IMPORT_NAMED_RE.finditer(clean):
+            if in_ts_spans(m.start(), str_spans):
+                continue
+            spec_str, imp_path = m.group(1), m.group(2)
+            mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
+            if not mkey:
+                continue
+            _register_named_specs(spec_str, mkey)
+
         for m in IMPORT_NS_RE.finditer(clean):
+            if in_ts_spans(m.start(), str_spans):
+                continue
             ns_alias, imp_path = m.group(1), m.group(2)
             mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
             if mkey:
                 ns_map[ns_alias] = mkey
 
         for m in IMPORT_DEFAULT_RE.finditer(clean):
+            if in_ts_spans(m.start(), str_spans):
+                continue
             def_alias, imp_path = m.group(1), m.group(2)
             mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
             if mkey:
@@ -196,6 +291,8 @@ def audit_ts_tests(
         # File-level mock aliases (`const mockScore = scoreShotConsistencyBest as ...`)
         file_aliases: dict[str, FuncSpec] = {}
         for m_al in MOCK_ALIAS_RE.finditer(clean):
+            if in_ts_spans(m_al.start(), str_spans):
+                continue
             alias_name = m_al.group(1)
             orig_expr = m_al.group(2) or m_al.group(3)
             if orig_expr:
@@ -204,14 +301,13 @@ def audit_ts_tests(
                     file_aliases[alias_name] = fspec
 
         # File-level object factory helpers (`const mkScore = (...) => ({ score, ... })`)
-        obj_factories = _extract_file_obj_factories(clean)
-        assertion_helpers = _extract_assertion_helpers(clean)
+        obj_factories = _extract_file_obj_factories(clean, str_spans)
+        assertion_helpers = _extract_assertion_helpers(clean, str_spans)
 
         # 1. File-level `vi.mock('...', () => ({ ... }))` checks
-        str_spans = _compute_string_spans(clean)
         mocked_modules: set[str] = set()
         for m in VI_MOCK_RE.finditer(clean):
-            if _in_spans(m.start(), str_spans):
+            if in_ts_spans(m.start(), str_spans):
                 continue
             imp_path = m.group(1)
             line = clean.count("\n", 0, m.start()) + 1
@@ -264,7 +360,7 @@ def audit_ts_tests(
         # 1b. Audit `beforeEach(...)` / `beforeAll(...)` mock setup blocks (no MRC006 check)
         before_each_spy_vars: dict[str, FuncSpec] = {}
         for m_be in BEFORE_EACH_RE.finditer(clean):
-            if _in_spans(m_be.start(), str_spans):
+            if in_ts_spans(m_be.start(), str_spans):
                 continue
             open_call_paren = m_be.end() - 1
             be_body, be_offset = _extract_test_callback_body(clean, open_call_paren + 1, open_call_paren)
@@ -286,17 +382,14 @@ def audit_ts_tests(
             )
             before_each_spy_vars.update(local_spies)
 
-        # 2. Audit each `it(...)` / `test(...)` block
-        for m_test in TEST_BLOCK_RE.finditer(clean):
-            if _in_spans(m_test.start(), str_spans):
-                continue
-            test_name = m_test.group(2)
-            test_line = clean.count("\n", 0, m_test.start()) + 1
-            open_call_paren = clean.rfind("(", m_test.start(), m_test.end())
-            tbody, body_offset = _extract_test_callback_body(clean, m_test.end(), open_call_paren)
+        # 2. Audit each `it(...)` / `test(...)` block (supports nested `it.each(...)`)
+        for test_name, test_line, after_comma_idx, open_call_paren in _iter_ts_test_blocks(clean, str_spans):
+            tbody, body_offset = _extract_test_callback_body(clean, after_comma_idx, open_call_paren)
             if tbody is None:
                 continue
             body_base_line = clean.count("\n", 0, body_offset) + 1
+            test_end_line = body_base_line + tbody.count("\n")
+            test_line_range = (test_line, max(test_line, test_end_line))
             result.checked_tests += 1
 
             base_spies = {**file_aliases, **before_each_spy_vars}
@@ -328,9 +421,41 @@ def audit_ts_tests(
                 assertion_helpers,
                 index,
                 add_finding,
+                test_line_range=test_line_range,
             )
 
     return result
+
+
+def _iter_ts_test_blocks(
+    clean: str,
+    str_spans: list[tuple[int, int]],
+) -> list[tuple[str, int, int, int]]:
+    """Find `(test_name, test_line, after_comma_idx, open_call_paren)` for `it/test`, including nested `it.each(...)`."""
+    blocks: list[tuple[str, int, int, int]] = []
+    n = len(clean)
+    name_re = re.compile(r"^\s*(['\"`])((?:\\.|(?!\1).)*?)\1\s*,", re.DOTALL)
+    for m in TEST_HEAD_RE.finditer(clean):
+        if in_ts_spans(m.start(), str_spans):
+            continue
+        modifier = m.group(1)
+        open_paren = m.end() - 1
+        if modifier == "each":
+            _, each_close = extract_balanced(clean, open_paren, "(", ")")
+            j = each_close + 1
+            while j < n and clean[j].isspace():
+                j += 1
+            if j >= n or clean[j] != "(":
+                continue
+            open_paren = j
+        m_name = name_re.match(clean[open_paren + 1 :])
+        if not m_name:
+            continue
+        test_name = m_name.group(2)
+        test_line = clean.count("\n", 0, m.start()) + 1
+        after_comma = open_paren + 1 + m_name.end()
+        blocks.append((test_name, test_line, after_comma, open_paren))
+    return blocks
 
 
 def _extract_impl_return_expr(raw_arg: str) -> str | None:
@@ -397,6 +522,9 @@ def _check_ts_mock_payload(
     if pval.kind == "unknown":
         result.unknown_payloads += 1
         return
+    nested_unk = count_nested_unknowns(pval)
+    if nested_unk:
+        result.unknown_payloads += nested_unk
     for certainty, msg in check_payload_against_func(fspec, pval, index.schemas):
         add_finding(
             "MRC002",
@@ -410,6 +538,44 @@ def _check_ts_mock_payload(
             target_ref=f"{fspec.file}:{fspec.line}",
             fix_hint=f"按 `{fspec.file}:{fspec.line}` 的 TS 类型契约补齐或修正 Mock 字段。",
         )
+
+
+def _check_chained_mock_calls(
+    tbody: str,
+    start_pos: int,
+    body_base_line: int,
+    fspec: FuncSpec,
+    rel: str,
+    test_name: str,
+    obj_factories: dict[str, str],
+    index: TsRepoIndex,
+    result: TsAuditResult,
+    add_finding,
+) -> None:
+    """Follow arbitrary `.mockReturnValueOnce(...).mockReturnValueOnce(...)` chains after an anchor expression."""
+    pos = start_pos
+    while True:
+        m_chain = MOCK_CHAIN_RE.match(tbody[pos:])
+        if not m_chain:
+            break
+        chain_open = pos + m_chain.end() - 1
+        arg_str, close_p = extract_balanced(tbody, chain_open, "(", ")")
+        if arg_str is None:
+            break
+        link_line = body_base_line + tbody.count("\n", 0, pos + m_chain.start(1))
+        _check_ts_mock_payload(
+            fspec,
+            m_chain.group(1),
+            arg_str,
+            link_line,
+            rel,
+            test_name,
+            obj_factories,
+            index,
+            result,
+            add_finding,
+        )
+        pos = close_p + 1
 
 
 def _scan_ts_block_mocks(
@@ -426,10 +592,10 @@ def _scan_ts_block_mocks(
     add_finding,
 ) -> dict[str, FuncSpec]:
     spy_vars: dict[str, FuncSpec] = dict(base_spies)
-    tbody_str_spans = _compute_string_spans(tbody)
+    tbody_str_spans = compute_ts_string_spans(tbody)
 
     for m_spy in SPY_ON_RE.finditer(tbody):
-        if _in_spans(m_spy.start(), tbody_str_spans):
+        if in_ts_spans(m_spy.start(), tbody_str_spans):
             continue
         obj_name, method_name = m_spy.group(1), m_spy.group(2)
         sline = body_base_line + tbody.count("\n", 0, m_spy.start())
@@ -479,40 +645,27 @@ def _scan_ts_block_mocks(
             result.resolved_mocks += 1
             spy_vars[f"{obj_name}.{method_name}"] = fspec
             prefix_line = tbody[: m_spy.start()].splitlines()[-1] if tbody[: m_spy.start()] else ""
-            m_assign = re.search(r"(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$", prefix_line)
+            # Supports both `const spy = vi.spyOn(...)` and reassignment `spy = vi.spyOn(...)` in beforeEach
+            m_assign = re.search(r"(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*$", prefix_line)
             if m_assign:
                 spy_vars[m_assign.group(1)] = fspec
-            # Check chained `.mockReturnValue(...)` / `.mockResolvedValue(...)` / `.mockImplementation(...)`
-            m_chain = MOCK_CHAIN_RE.match(tbody[m_spy.end() :])
-            if m_chain:
-                chain_open = m_spy.end() + m_chain.end() - 1
-                arg_str, _ = extract_balanced(tbody, chain_open, "(", ")")
-                if arg_str is not None:
-                    _check_ts_mock_payload(
-                        fspec,
-                        m_chain.group(1),
-                        arg_str,
-                        sline,
-                        rel,
-                        test_name,
-                        obj_factories,
-                        index,
-                        result,
-                        add_finding,
-                    )
+            # Follow entire `.mockReturnValueOnce(...).mockReturnValueOnce(...)` chain
+            _check_chained_mock_calls(
+                tbody, m_spy.end(), body_base_line, fspec, rel, test_name, obj_factories, index, result, add_finding
+            )
         else:
             result.ts_unresolved_mocks += 1
 
-    # Direct `mockFn.mockResolvedValue(...)` / `mockImplementation(...)`
+    # Direct `mockFn.mockResolvedValue(...)` / `mockImplementation(...)` (with chained `.mock*Once(...)`)
     for m_mv in MOCK_VALUE_CALL_RE.finditer(tbody):
-        if _in_spans(m_mv.start(), tbody_str_spans):
+        if in_ts_spans(m_mv.start(), tbody_str_spans):
             continue
         target_expr = m_mv.group(1)
         method_kind = m_mv.group(2)
         mline = body_base_line + tbody.count("\n", 0, m_mv.start())
         fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
         paren_idx = m_mv.end() - 1
-        arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+        arg_str, close_p = extract_balanced(tbody, paren_idx, "(", ")")
         result.checked_mocks += 1
         if fspec and arg_str is not None:
             result.resolved_mocks += 1
@@ -528,22 +681,25 @@ def _scan_ts_block_mocks(
                 result,
                 add_finding,
             )
+            _check_chained_mock_calls(
+                tbody, close_p + 1, body_base_line, fspec, rel, test_name, obj_factories, index, result, add_finding
+            )
         else:
             result.ts_unresolved_mocks += 1
 
-    # `vi.mocked(fn).mockResolvedValue(...)` / `mockImplementation(...)` / `mockRejectedValue(...)`
+    # `vi.mocked(fn).mockResolvedValue(...)` / `mockImplementation(...)` / `mockRejectedValue(...)` (with chains)
     for m_vm in re.finditer(
         r"\b(?:vi|jest)\.mocked\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)\s*\.\s*(mockResolvedValue|mockResolvedValueOnce|mockReturnValue|mockReturnValueOnce|mockImplementation|mockImplementationOnce|mockRejectedValue|mockRejectedValueOnce)\s*\(",
         tbody,
     ):
-        if _in_spans(m_vm.start(), tbody_str_spans):
+        if in_ts_spans(m_vm.start(), tbody_str_spans):
             continue
         target_expr = m_vm.group(1)
         method_kind = m_vm.group(2)
         mline = body_base_line + tbody.count("\n", 0, m_vm.start())
         fspec = _resolve_ts_mock_func(target_expr, sym_map, ns_map, spy_vars, index)
         paren_idx = m_vm.end() - 1
-        arg_str, _ = extract_balanced(tbody, paren_idx, "(", ")")
+        arg_str, close_p = extract_balanced(tbody, paren_idx, "(", ")")
         result.checked_mocks += 1
         if fspec and arg_str is not None:
             result.resolved_mocks += 1
@@ -558,6 +714,9 @@ def _scan_ts_block_mocks(
                 index,
                 result,
                 add_finding,
+            )
+            _check_chained_mock_calls(
+                tbody, close_p + 1, body_base_line, fspec, rel, test_name, obj_factories, index, result, add_finding
             )
         else:
             result.ts_unresolved_mocks += 1
@@ -568,7 +727,13 @@ def _scan_ts_block_mocks(
 def _is_internal_ts_specifier(imp_path: str, ts_aliases: list[tuple[str, list[str]]]) -> bool:
     if imp_path.startswith("."):
         return True
-    return any(imp_path.startswith(prefix) for prefix, _ in ts_aliases)
+    for pat, _ in ts_aliases:
+        if pat.endswith("*"):
+            if imp_path.startswith(pat[:-1]):
+                return True
+        elif imp_path == pat:
+            return True
+    return False
 
 
 def _resolve_ts_import(
@@ -578,20 +743,26 @@ def _resolve_ts_import(
     index: TsRepoIndex,
     ts_aliases: list[tuple[str, list[str]]],
 ) -> str | None:
+    root_resolved = root.resolve()
     candidate_bases: list[Path] = []
     if imp_path.startswith("."):
         candidate_bases.append((test_path.parent / imp_path).resolve())
     else:
-        for prefix, targets in ts_aliases:
-            if imp_path.startswith(prefix):
-                rest = imp_path[len(prefix) :]
+        for pat, targets in ts_aliases:
+            if pat.endswith("*"):
+                prefix = pat[:-1]
+                if imp_path.startswith(prefix):
+                    rest = imp_path[len(prefix) :]
+                    for tgt in targets:
+                        base = (root_resolved / tgt / rest).resolve() if tgt else (root_resolved / rest).resolve()
+                        candidate_bases.append(base)
+            elif imp_path == pat:
                 for tgt in targets:
-                    base = (root / tgt / rest).resolve() if tgt else (root / rest).resolve()
-                    candidate_bases.append(base)
+                    candidate_bases.append((root_resolved / tgt).resolve())
 
     for cand_base in candidate_bases:
         try:
-            rel = cand_base.relative_to(root.resolve()).as_posix()
+            rel = cand_base.relative_to(root_resolved).as_posix()
         except ValueError:
             continue
         for suffix in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
@@ -603,16 +774,21 @@ def _resolve_ts_import(
     return None
 
 
-def _extract_file_obj_factories(clean: str) -> dict[str, str]:
+def _extract_file_obj_factories(clean: str, str_spans: list[tuple[int, int]] | None = None) -> dict[str, str]:
     """Capture file-local arrow/function helpers returning object literals: `const mk = (...) => ({ ... })`."""
+    spans = str_spans if str_spans is not None else compute_ts_string_spans(clean)
     factories: dict[str, str] = {}
     for m in ARROW_OBJ_FACTORY_RE.finditer(clean):
+        if in_ts_spans(m.start(), spans):
+            continue
         fname = m.group(1)
         brace_open = m.end() - 1
         obj_body, _ = extract_balanced(clean, brace_open, "{", "}")
         if obj_body is not None:
             factories[fname] = "{" + obj_body + "}"
     for m in FUNC_HELPER_RE.finditer(clean):
+        if in_ts_spans(m.start(), spans):
+            continue
         fname = m.group(1)
         brace_open = m.end() - 1
         fbody, _ = extract_balanced(clean, brace_open, "{", "}")
@@ -626,63 +802,20 @@ def _extract_file_obj_factories(clean: str) -> dict[str, str]:
     return factories
 
 
-def _extract_assertion_helpers(clean: str) -> set[str]:
+def _extract_assertion_helpers(clean: str, str_spans: list[tuple[int, int]] | None = None) -> set[str]:
     """Identify local helper functions in the test file whose body executes `expect(` or `assert`."""
+    spans = str_spans if str_spans is not None else compute_ts_string_spans(clean)
     helpers: set[str] = set()
     for regex in (FUNC_HELPER_RE, ARROW_HELPER_RE):
         for m in regex.finditer(clean):
+            if in_ts_spans(m.start(), spans):
+                continue
             hname = m.group(1)
             brace_open = m.end() - 1
             hbody, _ = extract_balanced(clean, brace_open, "{", "}")
             if hbody and re.search(r"\b(?:expect\s*\(|assert(?:\.[A-Za-z]+)?\s*\()", hbody):
                 helpers.add(hname)
     return helpers
-
-
-def _compute_string_spans(text: str) -> list[tuple[int, int]]:
-    """Return sorted [(start, end)] intervals of all string / template / regex literals."""
-    spans: list[tuple[int, int]] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch in ("'", '"', "`"):
-            quote = ch
-            start = i
-            i += 1
-            while i < n:
-                c = text[i]
-                if c == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if c == quote:
-                    spans.append((start, i))
-                    i += 1
-                    break
-                i += 1
-            continue
-        if ch == "/" and _is_regex_start(text, i):
-            end_rx = _skip_regex_literal(text, i)
-            if end_rx > i:
-                spans.append((i, end_rx))
-                i = end_rx + 1
-                continue
-        i += 1
-    return spans
-
-
-def _in_spans(pos: int, spans: list[tuple[int, int]]) -> bool:
-    lo, hi = 0, len(spans) - 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        s, e = spans[mid]
-        if pos < s:
-            hi = mid - 1
-        elif pos > e:
-            lo = mid + 1
-        else:
-            return True
-    return False
 
 
 def _extract_test_callback_body(text: str, after_comma_idx: int, open_call_paren: int) -> tuple[str | None, int]:
@@ -910,20 +1043,21 @@ def _audit_ts_expectations_and_calls(
     assertion_helpers: set[str],
     index: TsRepoIndex,
     add_finding,
+    test_line_range: tuple[int, int] | None = None,
 ) -> None:
     real_cnt = 0
     taut_cnt = 0
     weak_cnt = 0
 
     # 1. Balanced scan of all `expect(...)` chains (ignore matches inside string/regex literals)
-    tbody_str_spans = _compute_string_spans(tbody)
+    tbody_str_spans = compute_ts_string_spans(tbody)
     dangling_cnt = 0
     for m_exp in re.finditer(r"\bexpect\.(?:assertions|hasAssertions)\s*\(", tbody):
-        if not _in_spans(m_exp.start(), tbody_str_spans):
+        if not in_ts_spans(m_exp.start(), tbody_str_spans):
             real_cnt += 1
 
     for m_exp in re.finditer(r"\bexpect(?:\.(?:poll|soft))?\s*\(", tbody):
-        if _in_spans(m_exp.start(), tbody_str_spans):
+        if in_ts_spans(m_exp.start(), tbody_str_spans):
             continue
         open_p = m_exp.end() - 1
         subj_raw, close_p = extract_balanced(tbody, open_p, "(", ")")
@@ -943,7 +1077,8 @@ def _audit_ts_expectations_and_calls(
         m_open = close_p + 1 + m_chain.end() - 1
         arg_raw, _ = extract_balanced(tbody, m_open, "(", ")")
         arg = (arg_raw or "").strip()
-        has_not = bool(re.match(r"^\s*\.\s*not\b", tail))
+        prefix_chain = m_chain.group(0)[: m_chain.start(1) - m_chain.start(0)]
+        has_not = bool(re.search(r"\.\s*not\b", prefix_chain))
 
         # Check `toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith` signature binding (MRC003)
         if matcher in CALL_MATCHERS and not has_not and arg_raw is not None:
@@ -988,7 +1123,7 @@ def _audit_ts_expectations_and_calls(
 
     # 2. Node `node:assert` / Chai `assert(...)` & `assert.<method>(...)`
     for m_as in re.finditer(r"\bassert(?:\.([A-Za-z]+))?\s*\(", tbody):
-        if _in_spans(m_as.start(), tbody_str_spans):
+        if in_ts_spans(m_as.start(), tbody_str_spans):
             continue
         method = m_as.group(1) or "ok"
         a_open = m_as.end() - 1
@@ -1018,6 +1153,7 @@ def _audit_ts_expectations_and_calls(
             title,
             f"测试 `{test_name}` 未包含任何有效 `expect(...).matcher(...)` 或 `assert` 断言。",
             fix_hint="添加针对返回结果、DOM 状态或异常的明确断言。",
+            line_range=test_line_range,
         )
     elif taut_cnt > 0 and real_cnt == 0:
         add_finding(
@@ -1030,6 +1166,7 @@ def _audit_ts_expectations_and_calls(
             "永真恒等式假断言（如 `expect(true).toBe(true)`）",
             f"测试 `{test_name}` 仅包含恒真断言。",
             fix_hint="替换为针对业务返回值的断言。",
+            line_range=test_line_range,
         )
     elif real_cnt == 0 and has_mocks and weak_cnt > 0:
         add_finding(
@@ -1042,4 +1179,5 @@ def _audit_ts_expectations_and_calls(
             "弱断言测试：仅检查了 `toBeDefined` 或 `toHaveBeenCalled`",
             f"测试 `{test_name}` 配置了 Mock，但未校验任何具体业务返回值或状态。",
             fix_hint="使用 `toEqual` / `toMatchObject` 校验实际业务输出字段。",
+            line_range=test_line_range,
         )
