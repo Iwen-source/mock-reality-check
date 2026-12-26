@@ -68,15 +68,15 @@ flowchart TD
     Candidates --> HasCandidates{"存在候选？"}
     HasCandidates -->|"否"| Merge
     HasCandidates -->|"是"| Copy["创建工作副本"]
-    Copy --> Baseline["运行未变异基线测试"]
-    Baseline --> Pass{"基线通过？"}
-    Pass -->|"否或执行出错"| Error["清理工作副本<br/>返回执行错误，退出码 3"]
+    Copy --> Baseline["运行未变异基线测试<br/>执行可用的导入来源检查"]
+    Baseline --> Pass{"基线检查通过？"}
+    Pass -->|"否或执行出错"| Error["清理工作副本并保留报告<br/>返回执行错误，退出码 3"]
     Pass -->|"是"| Inject["改写一个候选位置"]
     Inject --> Run["运行所选测试"]
-    Run --> Status{"测试结果"}
-    Status -->|"退出码 0"| Survived["SURVIVED<br/>记录 MRC007，需复核变异语义"]
-    Status -->|"非零退出（断言失败）"| Killed["KILLED<br/>留存退出码与脱敏输出尾部"]
-    Status -->|"非零退出（收集/语法/OOM）"| MutErr["ERROR<br/>启发式 [POSSIBLE] 标注，不计入击杀"]
+    Run --> Status{"测试结果与可用的导入检查"}
+    Status -->|"测试通过且导入检查无错误"| Survived["SURVIVED<br/>记录 MRC007，需复核变异语义"]
+    Status -->|"断言失败且导入检查无错误"| Killed["KILLED<br/>留存退出码与脱敏输出尾部"]
+    Status -->|"收集/语法/OOM/导入检查失败"| MutErr["ERROR<br/>保留分类说明，不计入击杀"]
     Status -->|"超时"| Timeout["TIMEOUT<br/>单独记录，不计入击杀"]
     Survived --> Restore["字节级还原文件并清理字节码"]
     Killed --> Restore
@@ -89,7 +89,7 @@ flowchart TD
     Merge --> Output["写出 report.md / report.json<br/>按发现及阈值返回退出码"]
 ```
 
-没有候选时会跳过测试执行，在报告中显式警告且退出码不为 0（不构成变异验证）。基线失败时停止变异、保留静态发现写入报告并返回退出码 3；`SURVIVED` 需要排查覆盖缺口、等价变异与不可达路径，`ERROR` 与 `TIMEOUT` 单列且不计入击杀。
+没有候选时会跳过测试执行，在报告中显式警告且退出码不为 0（不构成变异验证）。基线测试或导入来源检查失败时停止变异、保留静态发现写入报告并返回退出码 3；变异期间导入检查失败或缺失结果时记为 `ERROR`。来源检查覆盖 pytest 主测试进程，具体边界见下文。`SURVIVED` 需要排查覆盖缺口、等价变异与不可达路径，`ERROR` 与 `TIMEOUT` 单列且不计入击杀。
 
 ### 核心代码导航
 
@@ -196,7 +196,7 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 | MRC004 | 支持 | 不适用（Python only） | Python 内部 Mock 缺少 `autospec`/`spec_set` 约束 |
 | MRC005 | 支持 | 不适用（Python only） | 用 Mock 替换被测函数自身 |
 | MRC006 | 支持 | 支持（剥离注释与字符串字面量） | 恒真、空壳或仅检查存在性的弱断言 |
-| MRC007 | 支持（AST + `compile()` 预检，6 类算子） | 支持（注释/字符串/泛型/CRLF 防护，无编译器预检，4 类带空格二元算子） | 变异后测试仍返回 0；按文件轮询抽样，`TIMEOUT`/`ERROR` 不计入击杀，全 `ERROR`/`TIMEOUT`/`SKIPPED` 返回退出码 1 |
+| MRC007 | 支持（AST 节点定位 + `compile()` 预检，6 类算子；pytest 导入来源检查） | 支持（注释/字符串/泛型/CRLF 防护，无编译器预检，4 类带空格二元算子） | 变异后测试返回 0 且可用的导入检查无错误；按文件轮询抽样，`TIMEOUT`/`ERROR` 不计入击杀，全 `ERROR`/`TIMEOUT`/`SKIPPED` 返回退出码 1 |
 
 详细示例见 [规则手册](skills/mock-reality-check/references/rules.md)。静态扫描对同一输入具有确定性；变异层受运行环境与超时影响，不承诺跨机逐字一致。发现层读取目标仓库 `pytest.ini` 时仅解析 `norecursedirs`（不解析 `testpaths` / `pythonpath`），支持 `src/` 布局探测与 `.mjs`/`.cjs`。
 
@@ -204,14 +204,16 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 
 `mutate` / `verify` 在 `<out>/../.sandbox` 创建工作副本并修改副本中的目标源文件。**工作副本不是安全隔离环境**：
 - 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值；注意白名单包含 `HOME`/`USERPROFILE`/`PYTHONPATH`/`NODE_OPTIONS` 以保证运行时正常，故用户主目录配置仍可读）。`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
+- Python 测试优先导入工作副本的源码（仓库根目录、`src/`、`lib/` 及发现的 `packages/*/src` 等目录），并将 `PYTHONPATH` 中指向原仓库的路径改写到副本，适用于常见的 editable install 布局。
+- pytest 在会话结束时检查主测试进程仍加载模块的 `__file__`。选中目标必须对应副本文件；若仍加载原仓库中已发现的项目 Python 文件，也会拒绝该结果，允许复用仓库内虚拟环境的依赖。基线检查失败时返回退出码 3，并在 `mutation_meta.import_path_errors` 保留原因；变异期间检查失败或缺失结果时记为 `ERROR`。未加载的目标仍可生成存活变异结论。非 pytest 的自定义 `--cmd` 仅应用路径改写，不执行该来源检查（`mutation_meta.python_import_check = "unsupported_runner"`）；独立子进程及已从模块表卸载的模块不在该检查覆盖范围内。
 - **默认全复制模式（不共享目录）**：工具自身不再通过硬链接或目录链接共享任何原仓库目录（单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 会跳过并在报告清单中明示）；大仓库全复制会增加磁盘与复制耗时，如需提速可显式传入 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。注意：测试代码若主动读写绝对路径或 `$HOME` 下文件，仍可能触及副本外文件。
 - 目标测试仍继承当前用户权限和网络访问能力，可能访问外部服务；重定向临时目录不能保证第三方测试的所有写入都在该目录。
 
 请仅对可信项目、可丢弃副本和合适虚拟环境运行；需要隔离不可信代码时由操作系统、容器或虚拟机提供边界。不要把生产凭据或真实业务数据交给不可信测试。
 
-Python 变异候选会先做 `compile()` 语法检查；TS/JS 变异采用文本替换（已跳过注释、字符串与泛型/箭头，二元运算符要求带空格），没有等价的编译预检。非零退出按启发式区分业务断言失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，附 `[POSSIBLE]` 说明），每个变异均留存退出码与脱敏后的末 2KB 输出尾部；`TIMEOUT` 单列且**不计入击杀**。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，总预算耗尽后剩余变异记为 `SKIPPED`（不计入分母）。单变异超时上限由 `--max-mutant-timeout`（默认 120s；基线上限 `min(this, 60s)`）控制，总预算由 `--mutation-budget` 控制。
+Python 变异按 AST 节点的精确位置修改运算符或返回值，保留无关字符串、注释与同一行的其他语句，并先做 `compile()` 语法检查；TS/JS 变异采用文本替换（已跳过注释、字符串与泛型/箭头，二元运算符要求带空格），没有等价的编译预检。非零退出按启发式区分业务断言失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，这类启发式分类附 `[POSSIBLE]` 说明）；导入来源检查失败或缺失结果也记为 `ERROR`，具体原因见 `classification_note`。每个变异均留存退出码与脱敏后的末 2KB 输出尾部；`TIMEOUT` 单列且**不计入击杀**。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，总预算耗尽后剩余变异记为 `SKIPPED`（不计入分母）。单变异超时上限由 `--max-mutant-timeout`（默认 120s；基线上限 `min(this, 60s)`）控制，总预算由 `--mutation-budget` 控制。
 
-工具先执行一次未变异基线。基线失败（或探测不到运行器）时会保留静态扫描发现与 `mutation_meta` 写入报告并返回退出码 3；零候选或全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效结论）时在报告显式警告且退出码为 1（不为 0）。零发现报告均附带 `checked_mocks = resolved_mocks + unresolved_mocks` 与分层未解析盲区统计。
+工具先执行一次未变异基线。基线测试/导入来源检查失败（或探测不到运行器）时会保留静态扫描发现与 `mutation_meta` 写入报告并返回退出码 3；零候选或全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效结论）时在报告显式警告且退出码为 1（不为 0）。零发现报告均附带 `checked_mocks = resolved_mocks + unresolved_mocks` 与分层未解析盲区统计。
 
 ## 报告与退出码
 
@@ -222,7 +224,7 @@ Python 变异候选会先做 `compile()` 语法检查；TS/JS 变异采用文本
 | 0 | 未达到当前规则阈值（且 `mutate`/`verify` 实际产生了有效 `KILLED`/`SURVIVED` 结论），不代表完整覆盖 |
 | 1 | 存在低于阻断阈值的 MED 警告，或 `mutate`/`verify` 零候选 / 全 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效变异结论） |
 | 2 | 发现达到 `--fail-on` 阈值的问题，默认 HIGH |
-| 3 | 路径、参数（含 `--max-mutants <= 0`）或执行错误，包括基线测试失败或无可用运行器（此时静态报告仍会生成） |
+| 3 | 路径、参数（含 `--max-mutants <= 0`）或执行错误，包括基线测试/导入来源检查失败或无可用运行器（此时静态报告仍会生成） |
 
 不应把消灭全部发现作为唯一目标。对照源码复核规则适用性，优先修复已确认的契约冲突与行为断言；解释误报、等价变异和未验证内容。
 

@@ -47,6 +47,37 @@ DEFAULT_MAX_MUTANT_TIMEOUT = 120.0
 SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
 
 
+_PYTEST_IMPORT_CHECK_PLUGIN = '''
+import json
+import sys
+from pathlib import Path
+
+
+def pytest_sessionfinish(session, exitstatus):
+    errors = []
+    checked = []
+    original_files = {Path(p) for p in ORIGINAL_FILES}
+    for name, module in list(sys.modules.items()):
+        origin = getattr(module, "__file__", None)
+        if not isinstance(origin, str):
+            continue
+        actual = Path(origin).resolve()
+        expected = EXPECTED_MODULES.get(name)
+        if expected:
+            checked.append(name)
+            if actual not in [Path(p) for p in expected]:
+                errors.append(f"{name}: 目标模块未从工作副本的对应文件导入")
+        elif actual in original_files:
+            errors.append(f"{name}: 模块仍从原仓库导入")
+    Path(RESULT_FILE).write_text(
+        json.dumps({"errors": sorted(set(errors)), "checked_modules": sorted(checked)}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    if errors:
+        session.exitstatus = 3
+'''
+
+
 _INFRA_ERROR_RE = re.compile(
     r"(?:ERROR collecting|Interrupted: \d+ errors? during collection|"
     r"fixture ['\"][^'\"]+['\"] not found|"
@@ -316,6 +347,10 @@ def run_micro_mutations(
         meta.update(copy_meta)
         env, passed_env_names = _build_sandbox_env(sandbox_tmp, extra_env_names=extra_env_names)
         meta["passed_env_names"] = passed_env_names
+        import_check = None
+        if any(c.rel_file.endswith(".py") for c in candidates):
+            import_check = _prepare_python_imports(layout, sandbox_work, sandbox_tmp, candidates, cmd, env)
+            meta["python_import_check"] = "pytest" if import_check else "unsupported_runner"
 
         # 1. Baseline check on unmutated code
         t0 = time.perf_counter()
@@ -331,6 +366,17 @@ def run_micro_mutations(
                 meta=meta,
             ) from exc
         base_sec = time.perf_counter() - t0
+        if import_check and (base_rc == 0 or import_check.is_file()):
+            check = _read_import_check(import_check)
+            meta["import_checked_modules"] = check.get("checked_modules", [])
+            meta["import_path_errors"] = check["errors"]
+            if check["errors"]:
+                raise BaselineFailureError(
+                    "基线测试导入来源检查失败，无法执行变异审计：" + "; ".join(check["errors"]),
+                    exit_code=base_rc,
+                    output_tail=_tail_output(base_out, base_err),
+                    meta=meta,
+                )
         if base_rc != 0:
             out_tail = _tail_output(base_out, base_err)
             raise BaselineFailureError(
@@ -387,6 +433,8 @@ def run_micro_mutations(
             output_tail = ""
             classification_note = ""
             try:
+                if import_check:
+                    import_check.unlink(missing_ok=True)
                 mrc, mout, merr = _run_with_group_timeout(cmd, sandbox_work, env, timeout=eff_timeout)
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
                 exit_code = mrc
@@ -395,6 +443,11 @@ def run_micro_mutations(
                     status = "SURVIVED"
                 else:
                     status, classification_note = _classify_mutant_failure(mrc, output_tail, cmd)
+                if import_check:
+                    check = _read_import_check(import_check)
+                    if check["errors"]:
+                        status = "ERROR"
+                        classification_note = "导入来源检查失败：" + "; ".join(check["errors"])
             except subprocess.TimeoutExpired as exc:
                 dur_ms = int((time.perf_counter() - mt0) * 1000)
                 status = "TIMEOUT"
@@ -597,6 +650,68 @@ def _purge_pyc_for(py_file: Path) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
+def _prepare_python_imports(
+    layout: RepoLayout,
+    work: Path,
+    tmp: Path,
+    candidates: list[CandidateMutant],
+    cmd: list[str],
+    env: dict[str, str],
+) -> Path | None:
+    """优先导入副本源码，并为 pytest 安装运行时导入来源检查。"""
+    root, work = layout.root.resolve(), work.resolve()
+    source_roots = {Path("src"), Path("lib")}
+    for source in layout.py_sources:
+        parts = source.resolve().relative_to(root).parts[:-1]
+        for index, part in enumerate(parts):
+            if part in ("src", "lib"):
+                source_roots.add(Path(*parts[:index + 1]))
+    import_roots = [work / p for p in sorted(source_roots) if (work / p).is_dir()] + [work]
+
+    path_key = next((key for key in env if key.upper() == "PYTHONPATH"), "PYTHONPATH")
+    inherited = env.pop(path_key, "")
+    paths = [str(p) for p in import_roots]
+    for entry in inherited.split(os.pathsep) if inherited else []:
+        original = (root / entry).resolve()
+        remapped = work / original.relative_to(root) if original.is_relative_to(root) else original
+        paths.append(str(remapped))
+    env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys(paths))
+    if not any("pytest" in part.lower() for part in cmd):
+        return None
+
+    expected: dict[str, list[str]] = {}
+    for rel_file in sorted({c.rel_file for c in candidates if c.rel_file.endswith(".py")}):
+        target = work / rel_file
+        for import_root in import_roots:
+            if not target.is_relative_to(import_root):
+                continue
+            parts = list(target.relative_to(import_root).with_suffix("").parts)
+            if parts[-1] == "__init__":
+                parts.pop()
+            if parts and all(p.isidentifier() for p in parts):
+                expected.setdefault(".".join(parts), []).append(str(target))
+
+    result_file = tmp / "import_paths.json"
+    plugin = tmp / "_mrc_import_check.py"
+    original_files = [str(p.resolve()) for p in layout.py_sources + layout.py_tests + layout.py_conftests]
+    plugin.write_text(
+        f"ORIGINAL_FILES = {original_files!r}\nRESULT_FILE = {str(result_file)!r}\nEXPECTED_MODULES = {expected!r}\n"
+        + _PYTEST_IMPORT_CHECK_PLUGIN,
+        encoding="utf-8",
+    )
+    env["PYTHONPATH"] = str(tmp.resolve()) + os.pathsep + env["PYTHONPATH"]
+    plugins = env.get("PYTEST_PLUGINS", "")
+    env["PYTEST_PLUGINS"] = ",".join(filter(None, [plugins, "_mrc_import_check"]))
+    return result_file
+
+
+def _read_import_check(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"errors": ["未取得 pytest 导入来源检查结果"]}
+
+
 def _detect_js_runner(root: Path) -> str | None:
     """Detect vitest or jest from package.json dependencies or scripts (structured JSON parse)."""
     pkg_json = root / "package.json"
@@ -675,8 +790,8 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
         return []
 
     lines = raw.splitlines()
-    # Collect AST-guided candidate line numbers and eligible mutation kinds
-    line_ops: dict[int, list[str]] = {}
+    # 保留 AST 节点位置，避免同一行的字符串或其他表达式被误改。
+    line_ops: dict[int, list[tuple[ast.AST, str]]] = {}
     skip_lines: set[int] = set()
 
     for node in ast.walk(tree):
@@ -696,20 +811,20 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
             continue
 
         if isinstance(node, ast.Compare):
-            line_ops.setdefault(lineno, []).append("COND_FLIP")
+            line_ops.setdefault(lineno, []).append((node, "COND_FLIP"))
         elif isinstance(node, ast.BoolOp):
-            line_ops.setdefault(lineno, []).append("LOGIC_OP_FLIP")
+            line_ops.setdefault(lineno, []).append((node, "LOGIC_OP_FLIP"))
         elif isinstance(node, ast.If):
-            line_ops.setdefault(lineno, []).append("GUARD_NEGATE")
+            line_ops.setdefault(lineno, []).append((node, "GUARD_NEGATE"))
         elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
             # Skip string literal concatenation
             if not (isinstance(node.left, ast.Constant) and isinstance(node.left.value, str)):
-                line_ops.setdefault(lineno, []).append("ARITH_OP_FLIP")
+                line_ops.setdefault(lineno, []).append((node, "ARITH_OP_FLIP"))
         elif isinstance(node, ast.Return) and node.value is not None:
             if isinstance(node.value, ast.Constant) and isinstance(node.value.value, bool):
-                line_ops.setdefault(lineno, []).append("BOOL_CONST_FLIP")
+                line_ops.setdefault(lineno, []).append((node, "BOOL_CONST_FLIP"))
             elif not (isinstance(node.value, ast.Constant) and node.value.value is None):
-                line_ops.setdefault(lineno, []).append("RETURN_SABOTAGE")
+                line_ops.setdefault(lineno, []).append((node, "RETURN_SABOTAGE"))
 
     mutants: list[CandidateMutant] = []
     seen: set[tuple[int, str]] = set()
@@ -719,8 +834,8 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
         stripped = orig.strip()
         if not stripped or stripped.startswith(("#", "@", "logger.", "logging.", "print(")):
             continue
-        for op in dict.fromkeys(line_ops[lineno]):
-            mut_line = _apply_py_line_mutation(orig, op)
+        for node, op in line_ops[lineno]:
+            mut_line = _apply_py_node_mutation(orig, node, op)
             if not mut_line or mut_line == orig or (lineno, mut_line) in seen:
                 continue
             # Compile-check candidate before accepting
@@ -745,62 +860,49 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
     return mutants
 
 
-def _apply_py_line_mutation(line: str, op: str) -> str | None:
-    code, comment = _split_inline_comment(line)
-    if op == "COND_FLIP":
-        replacements = [
-            (" is not None", " is None"),
-            (" is None", " is not None"),
-            (" not in ", " in "),
-            (" == ", " != "),
-            (" != ", " == "),
-            (" >= ", " < "),
-            (" <= ", " > "),
-            (" > ", " <= "),
-            (" < ", " >= "),
-        ]
-        for old, new in replacements:
-            if old in code:
-                return code.replace(old, new, 1) + comment
-    elif op == "LOGIC_OP_FLIP":
-        if " and " in code:
-            return code.replace(" and ", " or ", 1) + comment
-        if " or " in code:
-            return code.replace(" or ", " and ", 1) + comment
-    elif op == "BOOL_CONST_FLIP":
-        if "return True" in code:
-            return code.replace("return True", "return False", 1) + comment
-        if "return False" in code:
-            return code.replace("return False", "return True", 1) + comment
-    elif op == "ARITH_OP_FLIP":
-        if " + " in code:
-            return code.replace(" + ", " - ", 1) + comment
-        if " - " in code and "->" not in code:
-            return code.replace(" - ", " + ", 1) + comment
-        if " * " in code:
-            return code.replace(" * ", " // ", 1) + comment
-    elif op == "GUARD_NEGATE":
-        m = re.match(r"^(\s*if\s+)(.+)(:\s*)$", code)
-        if m:
-            return f"{m.group(1)}not ({m.group(2).strip()}){m.group(3)}{comment}"
-    elif op == "RETURN_SABOTAGE":
-        m = re.match(r"^(\s*return\s+)(.+)$", code)
-        if m:
-            return f"{m.group(1)}None{comment}"
+def _apply_py_node_mutation(line: str, node: ast.AST, op: str) -> str | None:
+    """按 AST 的 UTF-8 字节列定位，只改写指定节点或其运算符。"""
+    encoded = line.encode("utf-8")
+
+    def column(offset: int) -> int:
+        return len(encoded[:offset].decode("utf-8"))
+
+    def replace_value(value: ast.AST, replacement: str) -> str:
+        start, end = column(value.col_offset), column(value.end_col_offset)
+        return line[:start] + replacement + line[end:]
+
+    if isinstance(node, ast.Return):
+        replacement = str(not node.value.value) if op == "BOOL_CONST_FLIP" else "None"
+        return replace_value(node.value, replacement)
+    if isinstance(node, ast.If):
+        start, end = column(node.test.col_offset), column(node.test.end_col_offset)
+        return replace_value(node.test, f"not ({line[start:end]})")
+
+    if isinstance(node, ast.Compare):
+        left, right, operator = node.left, node.comparators[0], node.ops[0]
+        replacements = {
+            ast.Eq: ("==", "!="), ast.NotEq: ("!=", "=="),
+            ast.GtE: (">=", "<"), ast.LtE: ("<=", ">"),
+            ast.Gt: (">", "<="), ast.Lt: ("<", ">="),
+            ast.Is: (r"\bis\b", "is not"), ast.IsNot: (r"\bis\s+not\b", "is"),
+            ast.NotIn: (r"\bnot\s+in\b", "in"),
+        }
+    elif isinstance(node, ast.BoolOp):
+        left, right, operator = node.values[0], node.values[1], node.op
+        replacements = {ast.And: (r"\band\b", "or"), ast.Or: (r"\bor\b", "and")}
+    elif isinstance(node, ast.BinOp):
+        left, right, operator = node.left, node.right, node.op
+        replacements = {ast.Add: (r"\+", "-"), ast.Sub: ("-", "+"), ast.Mult: (r"\*", "//")}
+    else:
+        return None
+    if type(operator) not in replacements:
+        return None
+    pattern, replacement = replacements[type(operator)]
+    start, end = column(left.end_col_offset), column(right.col_offset)
+    match = re.search(pattern, line[start:end])
+    if match:
+        return line[:start + match.start()] + replacement + line[start + match.end():]
     return None
-
-
-def _split_inline_comment(line: str) -> tuple[str, str]:
-    in_str: str | None = None
-    for idx, ch in enumerate(line):
-        if in_str:
-            if ch == in_str and (idx == 0 or line[idx - 1] != "\\"):
-                in_str = None
-        elif ch in ("'", '"'):
-            in_str = ch
-        elif ch == "#":
-            return line[:idx], line[idx:]
-    return line, ""
 
 
 def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:

@@ -61,9 +61,9 @@ fi
    python "$SKILL_DIR/scripts/mrc.py" verify <repo> --target <业务文件> --tests <测试文件> --max-mutants 20 --out <报告目录>
    ```
 
-   `verify` 同时静态扫描并执行变异；`mutate` 只运行变异。`--cmd` 会实际执行指定测试命令。先确认未变异基线通过；优先使用少量目标与对应测试。
+   `verify` 同时静态扫描并执行变异；`mutate` 只运行变异。`--cmd` 会实际执行指定测试命令。先确认未变异基线通过；pytest 还会检查导入来源，基线来源检查失败时保留报告并返回退出码 3，原因见 `mutation_meta.import_path_errors`。优先使用少量目标与对应测试。
 
-4. 解读变异明细。`SURVIVED` 表示该变异下测试命令仍返回 0，应排除等价变异、不可达路径与选择了错误测试等情况；`ERROR` 表示启发式识别出的收集/语法/依赖错误；`TIMEOUT` 为超时。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，**`TIMEOUT` 与 `ERROR` 均不计入击杀**，`SKIPPED`（总预算耗尽）不计入分母。零候选时退出码不为 0，不算完成有效变异验证。
+4. 解读变异明细。`SURVIVED` 表示该变异下测试命令仍返回 0，且可用的导入来源检查无错误，应排除等价变异、不可达路径与选择了错误测试等情况；`ERROR` 包括启发式识别出的收集/语法/依赖错误，以及变异期间导入来源检查失败或缺失结果（原因见 `classification_note`，不产生 `MRC007`）；`TIMEOUT` 为超时。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`，**`TIMEOUT` 与 `ERROR` 均不计入击杀**，`SKIPPED`（总预算耗尽）不计入分母。零候选时退出码不为 0，不算完成有效变异验证。
 
 5. 对已确认的问题修复并复验，交付报告、执行命令、实际结果和未验证内容。无需为追求零发现而添加无业务价值断言；不能为了迁就工具而改业务契约或删除有效测试。
 
@@ -71,6 +71,7 @@ fi
 
 `mutate` / `verify` 会执行项目测试，在 `<out>/../.sandbox` 建工作副本并修改副本目标文件。**副本不是安全隔离环境**：
 - 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值；注意白名单包含 `HOME`/`USERPROFILE`/`PYTHONPATH`/`NODE_OPTIONS`）；`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
+- Python 优先导入副本的根目录、`src/`、`lib/` 与发现的多包源码目录，并将 `PYTHONPATH` 中的原仓库路径改写到副本，避免 editable install 测到原代码。pytest 在会话结束时检查主进程仍加载模块的 `__file__`；选中目标必须对应副本文件，也拒绝仍从原仓库已发现项目文件导入的模块，允许复用虚拟环境依赖。未加载目标仍可能存活；非 pytest 自定义命令仅做路径改写（`python_import_check = "unsupported_runner"`），独立子进程及已卸载模块不在来源检查范围内。
 - 默认全复制模式（不共享原仓库目录，单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 跳过并在报告列明）；如需提速可显式传 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。
 - 目标测试仍继承当前用户权限与网络访问能力，可能访问外部系统；临时目录重定向不能约束所有第三方写入。
 
@@ -92,6 +93,6 @@ python "$SKILL_DIR/scripts/mrc.py" explain <repo> --finding F-001 --out <报告�
 python "$SKILL_DIR/scripts/mrc.py" explain --rule MRC002
 ```
 
-`0` 为未达到当前规则阈值（且 `mutate`/`verify` 产生了有效 `KILLED`/`SURVIVED` 结论）；`1` 为 MED 警告，或 `mutate`/`verify` 零候选 / 全 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效变异结论）；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线失败或无可用运行器（`verify` 仍会写出静态报告）。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
+`0` 为未达到当前规则阈值（且 `mutate`/`verify` 产生了有效 `KILLED`/`SURVIVED` 结论）；`1` 为 MED 警告，或 `mutate`/`verify` 零候选 / 全 `TIMEOUT`/`ERROR`/`SKIPPED`（无有效变异结论）；`2` 为达到 `--fail-on` 的发现；`3` 为参数或执行错误，包括基线测试/导入来源检查失败或无可用运行器（`verify` 仍会写出静态报告）。默认阈值 HIGH。退出码不能代替输入质量和实际执行数量核查。
 
 完整规则和示例：[references/rules.md](references/rules.md)。

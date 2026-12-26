@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import venv
 from pathlib import Path
+
+import pytest
 
 from mrc.cli import main
 from mrc.discover import RepoLayout
-from mrc.mutator import _generate_ts_mutants, _resolve_test_command
+from mrc.mutator import _generate_py_mutants, _generate_ts_mutants, _resolve_test_command
 
 
 def test_p1_06_round_robin_sampling_covers_multiple_files_deterministically(tmp_path: Path) -> None:
@@ -164,3 +168,141 @@ def test_p1_07_mutation_budget_skips_remaining_and_excludes_from_denominator(tmp
     data = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     assert data["metrics"]["skipped_mutants"] >= 1
     assert data["metrics"]["executed_mutants"] < data["metrics"]["total_mutants"]
+
+
+@pytest.mark.parametrize(
+    ("line", "operator", "expected"),
+    [
+        ('    msg = "need n > 0"; ok = n > 0', "COND_FLIP", '    msg = "need n > 0"; ok = n <= 0'),
+        ('    msg = "a and b"; ok = a and b', "LOGIC_OP_FLIP", '    msg = "a and b"; ok = a or b'),
+        ('    msg = "a + b"; ok = a + b', "ARITH_OP_FLIP", '    msg = "a + b"; ok = a - b'),
+        ('    msg = "return True"; return True', "BOOL_CONST_FLIP", '    msg = "return True"; return False'),
+        ('    msg = "中文 # n > 0"; ok = n > 0 # 边界', "COND_FLIP", '    msg = "中文 # n > 0"; ok = n <= 0 # 边界'),
+        ('    msg = "need \\"n > 0\\""; ok = n > 0', "COND_FLIP", '    msg = "need \\"n > 0\\""; ok = n <= 0'),
+        ("    msg = \"\"\"need 'n > 0'\"\"\"; ok = n > 0", "COND_FLIP", "    msg = \"\"\"need 'n > 0'\"\"\"; ok = n <= 0"),
+        ('    msg = """need\n    n > 0"""; ok = n > 0', "COND_FLIP", '    n > 0"""; ok = n <= 0'),
+        ("    ok = a and b or n", "LOGIC_OP_FLIP", "    ok = a and b and n"),
+        ("    ok = a + b * n", "ARITH_OP_FLIP", "    ok = a - b * n"),
+    ],
+)
+def test_python_mutations_change_code_instead_of_strings(
+    tmp_path: Path, line: str, operator: str, expected: str,
+) -> None:
+    source = tmp_path / "sample.py"
+    source.write_text("def check(n=1, a=1, b=2):\n" + line + "\n", encoding="utf-8")
+    mutants = _generate_py_mutants(source, "sample.py", None)
+    assert len(mutants) == 1
+    assert mutants[0].operator == operator
+    assert mutants[0].mutated_line == expected
+
+
+def test_python_string_decoy_cli_kills_both_logic_mutants(tmp_path: Path) -> None:
+    repo = tmp_path / "string_decoy"
+    (repo / "tests").mkdir(parents=True)
+    (repo / "check.py").write_text(
+        'def check(n):\n    msg = "need n > 0"; ok = n > 0\n    return ok\n', encoding="utf-8",
+    )
+    (repo / "tests" / "test_check.py").write_text(
+        "from check import check\ndef test_check():\n"
+        "    assert check(1) is True\n    assert check(0) is False\n", encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    assert main(["mutate", str(repo), "--target", "check.py", "--out", str(out)]) == 0
+    data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert [m["status"] for m in data["mutants"]] == ["KILLED", "KILLED"]
+    assert data["metrics"]["mutation_score"] == 1.0
+    assert data["findings"] == []
+
+
+@pytest.fixture
+def editable_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    env_dir = tmp_path / "editable_repo" / ".venv"
+    venv.EnvBuilder(with_pip=False, system_site_packages=True).create(env_dir)
+    if os.name == "nt":
+        python = env_dir / "Scripts" / "python.exe"
+        site_packages = env_dir / "Lib" / "site-packages"
+    else:
+        python = env_dir / "bin" / "python"
+        site_packages = env_dir / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    (site_packages / "editable_dependency.py").write_text("VALUE = 5\n", encoding="utf-8")
+    return site_packages
+
+
+@pytest.mark.parametrize(
+    ("source_root", "pythonpath_kind"),
+    [("src", None), ("packages/demo/src", None), ("src", "absolute"), ("src", "relative")],
+)
+def test_editable_imports_and_pythonpath_use_working_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, editable_python: Path,
+    source_root: str, pythonpath_kind: str | None,
+) -> None:
+    repo = tmp_path / "editable_repo"
+    src = repo / source_root
+    (src / "editable_pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (src / "editable_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    source = src / "editable_pkg" / "calc.py"
+    original = "def add(a, b):\n    return a + b\n"
+    source.write_text(original, encoding="utf-8")
+    # 路径式 PEP 660 editable 安装通过 .pth 将原仓库源码加入导入路径。
+    (editable_python / "editable_repo.pth").write_text(str(src) + "\n", encoding="utf-8")
+    path_assertion = ""
+    if pythonpath_kind:
+        (repo / "support").mkdir()
+        paths = [src, repo / "support"] if pythonpath_kind == "absolute" else [Path(source_root), Path("support")]
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join(str(path) for path in paths))
+        path_assertion = '    assert str(Path.cwd() / "support") in sys.path\n'
+    (repo / "tests" / "test_calc.py").write_text(
+        "import sys\nfrom pathlib import Path\nfrom editable_dependency import VALUE\nfrom editable_pkg.calc import add\n"
+        "def test_add():\n    assert add(2, 3) == VALUE\n" + path_assertion, encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    assert main(["mutate", str(repo), "--target", source.relative_to(repo).as_posix(), "--out", str(out)]) == 0
+    data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert [m["status"] for m in data["mutants"]] == ["KILLED"]
+    assert data["metrics"]["mutation_score"] == 1.0
+    assert source.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("redirect_phase", ["baseline", "mutation"])
+def test_original_source_forced_by_conftest_rejects_mutation_result(
+    tmp_path: Path, editable_python: Path, redirect_phase: str,
+) -> None:
+    repo = tmp_path / "forced_original"
+    src = repo / "src"
+    (src / "forced_pkg").mkdir(parents=True)
+    (repo / "tests").mkdir()
+    (src / "forced_pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (src / "forced_pkg" / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (editable_python / "forced_repo.pth").write_text(str(src) + "\n", encoding="utf-8")
+    if redirect_phase == "baseline":
+        conftest = f"import sys\nsys.path.insert(0, {str(src)!r})\n"
+    else:
+        conftest = (
+            "import sys\nfrom forced_pkg.calc import add\n"
+            "if add(2, 3) != 5:\n"
+            "    for name in list(sys.modules):\n"
+            "        if name == 'forced_pkg' or name.startswith('forced_pkg.'):\n"
+            "            del sys.modules[name]\n"
+            f"    sys.path.insert(0, {str(src)!r})\n"
+        )
+    (repo / "conftest.py").write_text(conftest, encoding="utf-8")
+    (repo / "tests" / "test_calc.py").write_text(
+        "from forced_pkg.calc import add\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8",
+    )
+    out = tmp_path / "out"
+    expected_exit = 3 if redirect_phase == "baseline" else 1
+    assert main(["mutate", str(repo), "--target", "src/forced_pkg/calc.py", "--out", str(out)]) == expected_exit
+    data = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    if redirect_phase == "baseline":
+        assert data["mutants"] == []
+        assert data["mutation_meta"]["baseline_failed"] is True
+        assert data["mutation_meta"]["import_path_errors"]
+    else:
+        assert [mutant["status"] for mutant in data["mutants"]] == ["ERROR"]
+        assert "导入来源检查失败" in data["mutants"][0]["classification_note"]
+        assert data["findings"] == []
+    assert (out / "report.md").is_file()

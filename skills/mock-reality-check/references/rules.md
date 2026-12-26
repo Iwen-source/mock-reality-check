@@ -69,9 +69,11 @@
 `mutate` / `verify` 会实际运行项目测试，需使用可信项目及用户授权的运行环境。
 
 1. 在 `<out>/../.sandbox` 建立工作副本：环境变量默认按必需白名单透传（`--env NAME` 显式放行），`.env*` 默认不复制（`--copy-dotenv` 显式启用），默认全复制模式不共享原仓库目录（`--share-deps` 可显式链接根级 `node_modules`/`.cache`/`.turbo`，此时写入会落回原仓库；单文件 >50MB、嵌套 `node_modules` 跳过并在报告列出）。工作副本仍非安全隔离环境，继承当前用户权限与网络访问能力。
-2. 候选按文件确定性轮询抽样（`--max-mutants >= 1`）。有候选时先执行未变异基线；基线失败或无运行器时仍写出静态报告（保留 `mutation_meta` 并标注变异未执行）并返回退出码 3。单变异超时为 `min(--max-mutant-timeout, max(5s, 4 × T_base))`（默认上限 120s，基线上限 `min(this, 60s)`），并支持 `--mutation-budget` 总预算与进程组回收。
-3. Python 用 AST 选择候选行并进行 `compile()` 检查（算子：`COND_FLIP`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在规范化 CRLF 并剥离注释/字符串区间后进行文本替换并避开泛型/箭头（二元运算符要求带空格；算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
-4. 测试命令返回 0 记为 `SURVIVED` 并产生 `MRC007`；非零退出按启发式区分业务失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，附 `[POSSIBLE]` 标注），超时单列 `TIMEOUT`，超预算单列 `SKIPPED`。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（`TIMEOUT` 与 `ERROR` 不计入击杀，`SKIPPED` 不计入分母）。每个变异均留存退出码与脱敏后的末 2KB 输出尾部供复核；若全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED` 或零候选，退出码为 1 并在报告显式警告无有效结论。
+2. 候选按文件确定性轮询抽样（`--max-mutants >= 1`）。有候选时先执行未变异基线；基线测试或导入来源检查失败、无运行器时，仍写出静态报告（保留 `mutation_meta` 并标注变异未执行）并返回退出码 3。单变异超时为 `min(--max-mutant-timeout, max(5s, 4 × T_base))`（默认上限 120s，基线上限 `min(this, 60s)`），并支持 `--mutation-budget` 总预算与进程组回收。
+3. Python 按 AST 节点位置精确修改运算符或返回值，换算 UTF-8 字节列以兼容中文，保留无关字符串、注释及同一行其他语句，并进行 `compile()` 检查（算子：`COND_FLIP`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在规范化 CRLF 并剥离注释/字符串区间后进行文本替换并避开泛型/箭头（二元运算符要求带空格；算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
+4. 测试命令返回 0 且可用的导入检查无错误时，记为 `SURVIVED` 并产生 `MRC007`；非零退出按启发式区分业务失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，这类启发式分类附 `[POSSIBLE]` 标注）。变异期间导入检查失败或缺失结果也记为 `ERROR`，原因见 `classification_note`，不产生 `MRC007`。超时单列 `TIMEOUT`，超预算单列 `SKIPPED`。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（`TIMEOUT` 与 `ERROR` 不计入击杀，`SKIPPED` 不计入分母）。每个变异均留存退出码与脱敏后的末 2KB 输出尾部供复核；若全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED` 或零候选，退出码为 1 并在报告显式警告无有效结论。
+
+Python 会优先导入副本根目录、`src/`、`lib/` 及发现的多包源码目录，并重写 `PYTHONPATH` 中的原仓库路径。pytest 在会话结束时检查主进程仍加载模块的 `__file__`：选中目标必须对应副本文件，也拒绝从原仓库已发现项目文件导入的模块，允许复用虚拟环境依赖。基线检查失败原因见 `mutation_meta.import_path_errors`。未加载的目标仍可能存活；非 pytest 自定义命令仅做路径改写（`mutation_meta.python_import_check = "unsupported_runner"`），独立子进程及已卸载模块不在来源检查范围内。
 
 **存活不自动证明测试有错。** 需要判断变异是否改变可达业务行为、测试选择是否正确；等价变异不应靠无意义断言“消灭”。非零退出也可能来自语法、依赖或基础设施错误，不能把所有 KILLED 都解释为业务断言成功。没有候选时零发现不表示有效执行了变异验证。
 
