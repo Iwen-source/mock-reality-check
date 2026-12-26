@@ -28,8 +28,8 @@
 
 ### `MRC001`：幽灵 Patch / Spy 目标
 - **判定条件**：
-  - Python：`@patch("pkg.mod.fn")`（含别名导入 `from unittest.mock import patch as p`）、`patch.object(mod, "fn")`、`monkeypatch.setattr(mod, "fn", ...)` 指向仓库内模块，但目标模块既未定义 `fn`，也未通过 `import` / `from ... import fn` 暴露该符号（含经典的“Patch 在定义处而非使用处”反向错误：被测模块根本没导入该名字）。若显式传入 `create=True`，仍报告 `MRC001` 但确定性降为 `POSSIBLE` 并注明需确认目标本应存在。
-  - TS/JS：`vi.mock('../api/ghost')` 模块文件不存在，或工厂函数 `() => ({ fakeFn: vi.fn() })` / `vi.spyOn(api, 'fakeFn')` 中的符号不在目标模块的 `export` 集合内。未在 `tsconfig.json`/`jsconfig.json` 声明的 `@/` 别名不再盲猜为内部路径。
+  - Python：`@patch("pkg.mod.fn")`（含别名导入 `from unittest.mock import patch as p`、类级 `@patch`、关键字参数 `patch(target=...)`、`patch.object(mod, attribute=...)`、`patch.multiple`）、`mocker.spy(mod, "fn")`、`monkeypatch.setattr(mod, "fn", ...)` 指向仓库内模块，但目标模块既未定义 `fn`，也未通过 `import` / `from ... import fn` 暴露该符号（含经典的“Patch 在定义处而非使用处”反向错误：被测模块根本没导入该名字）。若显式传入 `create=True`，仍报告 `MRC001` 但确定性降为 `POSSIBLE` 并注明需确认目标本应存在。
+  - TS/JS：`vi.mock('../api/ghost')` 模块文件不存在，或工厂函数 `() => ({ fakeFn: vi.fn() })` / `vi.spyOn(api, 'fakeFn')` 中的符号不在目标模块的 `export` 集合内。支持 `tsconfig.json` `extends` 继承与精确路径别名；未声明的 `@/` 别名不再盲猜为内部路径。
 - **修复示例**：
   ```python
   # 错误：payment.py 已将 charge_card 重命名为 capture_charge
@@ -41,26 +41,26 @@
 
 ### `MRC002`：Mock 返回值契约漂移
 - **契约提取源**：
-  - Python：`@dataclass`、Pydantic `BaseModel` / `SQLModel`、`TypedDict`（识别 `total=False`、`Required`、`NotRequired`）、`NamedTuple`、继承基类字段合并（排除 `ClassVar`）、函数返回注解（自动解包 `Optional[T]`、`T | None`、`list[T]`、`Awaitable[T]`），以及无注解函数体内的直接 `return {"k": ...}` 字典键交集（标为 `POSSIBLE`）；同时审计 `conftest.py` 中的 Mock 配置。
-  - TS/JS：`interface`（支持 `extends` 字段合并，区分 `x?: T` 与必填 `x: T | undefined`）、对象字面量 `type`、类方法与导出函数返回注解（自动解包 `Promise<T>`、`T[]`、`Array<T>`、`T | null | undefined` 及字面量联合类型 `'paid' | 'failed'`），支持 `beforeEach`、`mockImplementation` 及 `Class.prototype` `spyOn`。
+  - Python：`@dataclass`（支持 `field()` 必填识别、跳过 `InitVar`）、Pydantic `BaseModel` / `SQLModel`、`TypedDict`（识别 `total=False`、`Required`、`NotRequired`）、`NamedTuple`、按 Python MRO 合并继承基类字段（排除 `ClassVar`）、函数返回注解（支持模块限定注解如 `models.User`，自动解包 `Optional[T]`、`Union[T, None]`、`T | None`、`list[T]`、`Awaitable[T]`；非 Optional 契约拒绝 `None`），以及无注解函数体内的直接 `return {"k": ...}` 字典键交集（忽略嵌套子函数，标为 `POSSIBLE`）；同时审计 `conftest.py` 中的 Mock 配置，并识别 `conftest` 全局 fixture 与 `@pytest.mark.parametrize` 参数。
+  - TS/JS：`interface`（支持 `extends` 字段合并，区分 `x?: T` 与必填 `x: T | undefined`）、对象字面量 `type`、类方法、`export { a as b }` 别名与导出函数返回注解（自动解包 `Promise<T>`、`T[]`、`Array<T>`、`T | null | undefined` 及字面量联合类型 `'paid' | 'failed'`），支持混合导入、`let spy` + `beforeEach` 赋值、链式 `.mock*Once`、`mockImplementation` 及 `Class.prototype` `spyOn`。
 - **四类典型漂移**：
-  1. **访问模式冲突**：真实函数返回 `@dataclass` / `BaseModel`（属性访问 `.email`），Mock 却赋值为裸 `dict` `{"email": "..."}`。
+  1. **访问模式冲突**：真实函数或嵌套字段返回 `@dataclass` / `BaseModel`（属性访问 `.email`），Mock 却赋值为裸 `dict` `{"email": "..."}`。
   2. **幻觉/过期字段**：Mock 载荷出现契约中不存在的字段（自动给出编辑距离最近的字段提示，如 `user_id -> 疑似 id`）。
-  3. **缺失必填字段**：漏掉无默认值且非 Optional 的字段。
-  4. **类型与字面量枚举冲突**：如契约要求 `Literal["paid", "failed"]`，Mock 写了 `"success"`；或契约要求 `int`，Mock 写了 `"100"`。
+  3. **缺失必填字段或非空返回 `None`**：漏掉无默认值且非 Optional 的字段，或对非 Optional 契约返回 `None`。
+  4. **类型与字面量枚举冲突**：如契约要求 `Literal["paid", "failed"]`，Mock 写了 `"success"`；严格区分 `Literal[1, 2]` 与布尔 `True`；或契约要求 `int`，Mock 写了 `"100"`。
 
 ### `MRC003`：Mock 调用签名冲突
-- **判定条件**：将 `assert_called_with`、`assert_called_once_with`、`assert_any_call`、`toHaveBeenCalledWith` / `toHaveBeenCalledOnceWith` / `toHaveBeenLastCalledWith` / `toHaveBeenNthCalledWith` 以及测试内直接调用 Mock 的实参列表，与真实 `FuncSpec` 参数表（`posonly`、`pos_or_kw`、`*args`、`kwonly`、`**kwargs`、必填项）做静态绑定校验。
+- **判定条件**：将 `assert_called_with`、`assert_called_once_with`、`assert_any_call`、`AsyncMock` 的 `assert_awaited_with`/`assert_awaited_once_with`/`assert_any_await`、`toHaveBeenCalledWith` / `toHaveBeenCalledOnceWith` / `toHaveBeenLastCalledWith` / `toHaveBeenNthCalledWith` 以及测试内直接调用 Mock 的实参列表，与真实 `FuncSpec` 参数表（`posonly`、`pos_or_kw`、`*args`、`kwonly`、`**kwargs`、必填项及位置+关键字重复绑定）做静态绑定校验。
 
 ### `MRC004`：无规格约束的内部 Mock
-- **判定条件**：Python 测试对仓库内部模块调用 `patch` / `mocker.patch` 时未设置 `autospec=True`、`spec=...` 或 `spec_set=...`。
+- **判定条件**：Python 测试对仓库内部模块调用 `patch` / `mocker.patch` 时未设置 `autospec=True`、`spec=...` 或 `spec_set=...`。`monkeypatch.setattr` 与 `mocker.spy` 本身不支持 `autospec` 参数，不触发本规则。
 
 ### `MRC005`：被测对象自 Mock
-- **判定条件**：测试构造了 Mock 变量并在测试体内仅调用了该 Mock 对象本身（0 次真实业务函数调用），或 `test_<fn>` 直接将 `<fn>` 自身 Patch 掉并调用。
+- **判定条件**：测试构造了 Mock 变量并在测试体内仅调用了该 Mock 对象本身（0 次真实业务函数调用，含别名 `patch` 识别），或 `test_<fn>` 直接将 `<fn>` 自身 Patch 掉并调用。
 
 ### `MRC006`：空壳与弱断言
-- **HIGH 级**：测试体内无任何 `assert` / `pytest.raises` / `expect(...)`，或仅含 `assert True`、`assert x == x`、`expect(true).toBe(true)`。
-- **MED 级**：测试搭建了 Mock 依赖，却只写了 `assert result is not None`、`mock.assert_called()`、`expect(res).toBeDefined()`，对核心业务计算值零校验。
+- **HIGH 级**：测试体内无任何 `assert` / `pytest.raises` / `expect(...)`，或仅含 `assert True`、`assert x == x`、`self.assertTrue(True)`、`expect(true).toBe(true)`。
+- **MED 级**：测试搭建了 Mock 依赖（含无 `as m` 的 `with patch(...)`），却只写了 `assert result is not None`、`self.assertIsNotNone(result)`、`mock.assert_called()`、`mock.assert_awaited()`、`expect(res).toBeDefined()`（识别 `resolves.not`），对核心业务计算值零校验。`self.assertTrue(expr)` 按 `expr` 语义细分强/弱/恒真断言。
 
 ---
 
@@ -68,9 +68,9 @@
 
 `mutate` / `verify` 会实际运行项目测试，需使用可信项目及用户授权的运行环境。
 
-1. 在 `<out>/../.sandbox` 建立工作副本：环境变量默认按必需白名单透传（`--env NAME` 显式放行），`.env*` 默认不复制（`--copy-dotenv` 显式启用），默认全复制模式不共享原仓库目录（`--share-deps` 可显式链接根级 `node_modules`/`.cache`/`.turbo`，此时写入会落回原仓库；单文件 >50MB、嵌套 `node_modules` 跳过并在报告列出）。工作副本仍非安全隔离环境，继承当前用户权限与网络访问能力。
+1. 在 `<out>/../.sandbox` 建立工作副本：环境变量默认按必需白名单透传（`--env NAME` 显式放行），`.env*` 默认不复制（`--copy-dotenv` 显式启用），默认全复制模式不共享原仓库目录（`--share-deps` 可显式链接根级 `node_modules`/`.cache`/`.turbo`，此时写入会落回原仓库；单文件 >50MB、嵌套 `node_modules`、指向仓库外或悬空/循环符号链接均跳过并在报告列出）。工作副本仍非安全隔离环境，继承当前用户权限与网络访问能力。
 2. 候选按文件确定性轮询抽样（`--max-mutants >= 1`）。有候选时先执行未变异基线；基线测试或导入来源检查失败、无运行器时，仍写出静态报告（保留 `mutation_meta` 并标注变异未执行）并返回退出码 3。单变异超时为 `min(--max-mutant-timeout, max(5s, 4 × T_base))`（默认上限 120s，基线上限 `min(this, 60s)`），并支持 `--mutation-budget` 总预算与进程组回收。
-3. Python 按 AST 节点位置精确修改运算符或返回值，换算 UTF-8 字节列以兼容中文，保留无关字符串、注释及同一行其他语句，并进行 `compile()` 检查（算子：`COND_FLIP`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在规范化 CRLF 并剥离注释/字符串区间后进行文本替换并避开泛型/箭头（二元运算符要求带空格；算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
+3. Python 按 AST 节点位置与算子优先级（`COND_FLIP > LOGIC_OP_FLIP > ARITH_OP_FLIP > BOOL_CONST_FLIP > GUARD_NEGATE > RETURN_SABOTAGE`）精确修改运算符、多行 `if` 守卫或返回值，换算 UTF-8 字节列以兼容中文，避开字符串/序列拼接与乘法及 `path / "sub"` 虚假击杀，并进行 `compile()` 检查（算子：`COND_FLIP` 含 `in`/`not in`、`LOGIC_OP_FLIP`、`GUARD_NEGATE`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`/`/`/`//`/`%`、`BOOL_CONST_FLIP`、`RETURN_SABOTAGE`）；TS/JS 在规范化 CRLF 并剥离注释/正则/字符串区间后按 `\n` 切行进行文本替换并避开泛型/箭头（二元运算符要求带空格；算子：`COND_FLIP` 含 `===`/`!==`/`==`/`!=`/比较符、`LOGIC_OP_FLIP`、`BOOL_CONST_FLIP`、`ARITH_OP_FLIP` 含 `+`/`-`/`*`），无等价编译器预检。
 4. 测试命令返回 0 且可用的导入检查无错误时，记为 `SURVIVED` 并产生 `MRC007`；非零退出按启发式区分业务失败（`KILLED`）与收集/语法/依赖/OOM 错误（`ERROR`，这类启发式分类附 `[POSSIBLE]` 标注）。变异期间导入检查失败或缺失结果也记为 `ERROR`，原因见 `classification_note`，不产生 `MRC007`。超时单列 `TIMEOUT`，超预算单列 `SKIPPED`。击杀率公式为 `KILLED / (KILLED + SURVIVED + TIMEOUT + ERROR)`（`TIMEOUT` 与 `ERROR` 不计入击杀，`SKIPPED` 不计入分母）。每个变异均留存退出码与脱敏后的末 2KB 输出尾部供复核；若全部变异均为 `TIMEOUT`/`ERROR`/`SKIPPED` 或零候选，退出码为 1 并在报告显式警告无有效结论。
 
 Python 会优先导入副本根目录、`src/`、`lib/` 及发现的多包源码目录，并重写 `PYTHONPATH` 中的原仓库路径。pytest 在会话结束时检查主进程仍加载模块的 `__file__`：选中目标必须对应副本文件，也拒绝从原仓库已发现项目文件导入的模块，允许复用虚拟环境依赖。基线检查失败原因见 `mutation_meta.import_path_errors`。未加载的目标仍可能存活；非 pytest 自定义命令仅做路径改写（`mutation_meta.python_import_check = "unsupported_runner"`），独立子进程及已卸载模块不在来源检查范围内。

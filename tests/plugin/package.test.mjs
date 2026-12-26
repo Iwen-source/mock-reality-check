@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import test from 'node:test'
-import { apply } from '../../dsh/index.js'
+import { apply, parseFrontmatter } from '../../dsh/index.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -24,6 +25,23 @@ test('技能资源指向安装目录，卸载后同一宿主可重新注册', ()
   assert.equal(got.length, 2)
 })
 
+test('parseFrontmatter 支持单引号、双引号与 YAML 多行块', () => {
+  const meta = parseFrontmatter([
+    "name: 'mock-reality-check'",
+    'description: >',
+    '  First line of',
+    '  folded description.',
+    'notes: |',
+    '  line one',
+    '  line two',
+    "escaped: 'it''s ok'",
+  ].join('\n'))
+  assert.equal(meta.name, 'mock-reality-check')
+  assert.equal(meta.description, 'First line of folded description.')
+  assert.equal(meta.notes, 'line one\nline two')
+  assert.equal(meta.escaped, "it's ok")
+})
+
 test('注册失败能说明原因，修复后允许重试', () => {
   const errors = []
   const ctx = { skills: { register() { throw new Error('注册失败') } }, logger: { error: msg => errors.push(msg) } }
@@ -35,18 +53,32 @@ test('注册失败能说明原因，修复后允许重试', () => {
   assert.ok(ok)
 })
 
+function runNpmPack(packArgs, cwd) {
+  if (process.env.npm_execpath) {
+    return execFileSync(process.execPath, [process.env.npm_execpath, ...packArgs], { cwd, encoding: 'utf8' })
+  }
+  if (process.platform === 'win32') {
+    return execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm', ...packArgs], {
+      cwd,
+      encoding: 'utf8',
+    })
+  }
+  return execFileSync('npm', packArgs, { cwd, encoding: 'utf8' })
+}
+
 test('完整插件包搬到中文空格目录后，真实扫描、变异与 UTF8 输出可用', async () => {
-  const tempRoot = resolve(root, '.mrc')
+  const tempRoot = resolve(process.env.MRC_TEST_TMPDIR || tmpdir())
   mkdirSync(tempRoot, { recursive: true })
-  const scratch = mkdtempSync(join(tempRoot, 'plugin-pack-'))
+  const scratch = mkdtempSync(join(tempRoot, 'mrc-plugin-pack-'))
+  const npmCache = process.env.MRC_NPM_CACHE || join(scratch, 'npm-cache')
   try {
-    assert.ok(process.env.npm_execpath, '请使用 npm test 运行')
-    const packed = JSON.parse(execFileSync(process.execPath, [process.env.npm_execpath,
-      'pack', '--json', '--ignore-scripts', '--pack-destination', scratch,
-      '--cache', resolve(root, '.cache/npm')], { cwd: root, encoding: 'utf8' }))[0]
+    const packed = JSON.parse(
+      runNpmPack(['pack', '--json', '--ignore-scripts', '--pack-destination', scratch, '--cache', npmCache], root)
+    )[0]
     const paths = new Set(packed.files.map(file => file.path))
     for (const file of ['dsh/index.js', 'cordis.patch.yml', 'skills/mock-reality-check/SKILL.md',
       'skills/mock-reality-check/scripts/mrc.py', 'skills/mock-reality-check/scripts/mrc/contract.py',
+      'skills/mock-reality-check/scripts/mrc/ts_lexer.py',
       'skills/mock-reality-check/scripts/mrc/mutator.py', 'skills/mock-reality-check/references/rules.md', 'LICENSE']) {
       assert.ok(paths.has(file), `安装包缺少 ${file}`)
     }

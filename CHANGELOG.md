@@ -3,9 +3,15 @@
 ## 未发布
 
 - **修复 editable install 下的变异误判**：优先导入工作副本的 Python 源码，支持 `src/`、`lib/` 与发现的多包源码目录；将 `PYTHONPATH` 中指向原仓库的路径改写到副本，避免测试仍运行未变异的原始代码。
-- **增加 pytest 导入来源检查**：在主测试进程的会话结束时核对仍加载模块的 `__file__`。基线来源检查失败时保留报告并返回退出码 3；变异阶段检查失败或缺失结果时记为 `ERROR`，不产生存活变异发现。允许复用仓库内虚拟环境的依赖；非 pytest 自定义命令仅做路径改写，独立子进程及已卸载模块不在来源检查范围内。
-- **修复 Python 字符串变异误报**：按 AST 节点位置修改目标运算符或返回值，正确换算 UTF-8 字节列，避免误改字符串、注释或同一行的其他表达式。
-- **回归测试与说明**：新增 17 个用例，覆盖字符串与中文、多行文本、运算符位置、editable 导入、多包布局、`PYTHONPATH`、仓库内依赖以及基线和变异阶段的导入来源漂移；同步 README、Skill 与规则手册。
+- **增加 pytest 导入来源检查**：在主测试进程的会话结束时核对仍加载模块的 `__file__`（路径统一 `.resolve()` 规范化）。基线来源检查失败时保留报告并返回退出码 3；变异阶段检查失败或缺失结果时记为 `ERROR`，不产生存活变异发现。允许复用仓库内虚拟环境的依赖；非 pytest 自定义命令仅做路径改写（精准按可执行名或 `-m pytest` 判定，避免子串误判），独立子进程及已卸载模块不在来源检查范围内。
+- **修复 Python 变异生成器优先级与多行 `if` 守卫（P0-01 / P1-07）**：`ast.If` 仅按条件表达式 `node.test` 单行范围生成 `GUARD_NEGATE`，恢复对常规多行 `if`/`elif` 生效；引入算子优先级表（`COND_FLIP > LOGIC_OP_FLIP > ARITH_OP_FLIP > BOOL_CONST_FLIP > GUARD_NEGATE > RETURN_SABOTAGE`），防止单行 `return <expr>` 被粗粒度 `return None` 吞噬；补齐 `in`/`/`/`//`/`%` 算子并过滤字符串/序列拼接与乘法及 `path / "sub"` 造成的虚假 `KILLED`。
+- **修复 `--diff` 增量审查三条漏检路径（P0-02）**：接入 `git rev-parse --show-prefix` 兼容 monorepo 子目录执行；纯删行 hunk（`+start,0`）保留文件与锚点行以捕获删字段契约漂移与删断言；`MRC005`/`MRC006` 按测试函数起止行区间交集判定。
+- **修复 `_resolve_schema` 去重与契约校验漏洞（P0-03 / P1-01）**：短名回退按 `qualified_name` 去重并在索引阶段预解析模块限定注解（如 `models.User`）；修正 `Literal` 布尔与整数严格类型比对、非 Optional 返回 `None` 拦截、嵌套 Schema `access_mode` 与基础类型对称校验，以及位置+关键字参数重复绑定检测。
+- **补齐符号链接安全边界、目录剪枝与 Windows `--cmd` 解析（P0-04 / P0-05 / P2-01）**：`discover_repo` 改用 `os.walk` 提前剪枝忽略目录并拦截仓外/悬空符号链接（计入盲区）；工作副本复制跳过仓外/悬空/循环 symlink，POSIX 清理改用 `unlink()`；Windows 下 `--cmd` 正确剥离引号参数。
+- **强化 Python 与 TS/JS 静态准确率（P1-02 ~ P1-06）**：
+  - Python：修复嵌套函数污染 `inferred_dict_keys`、`dataclass.field()` 必填判定、`InitVar` 跳过、`Union[None, Literal[...]]` 保留枚举与多继承 MRO 左优先顺序；消除 `monkeypatch.setattr` 误报 `MRC004` 与 `self.assertTrue(expr)` 误报弱断言；支持 `AsyncMock` `assert_awaited*` 族、无 `as m` 的 `patch` 弱断言检测、两阶段 DFS 遍历、别名 `patch` 的 `MRC005` 识别、`conftest` 全局 fixture 与 `@pytest.mark.parametrize` 排除、类级 `@patch`、关键字 `patch(target=...)`、`new=`、`mocker.spy` 与 `patch.multiple`/`patch.dict`。
+  - TS/JS：抽取共享 `ts_lexer.py`，`strip_ts_comments` 支持正则字面量（防止 `/[/*]/` 清空整文件）与模板字符串 `${...}` 嵌套栈；统一在所有正则扫描前过滤字符串区间；支持 `let spy;` + `beforeEach` 赋值、链式 `.mock*Once` 全量检查、嵌套 `unknown_payloads` 计数、`export { a as b }` 函数/类映射、混合导入、`tsconfig` `extends` 继承与精确路径别名、嵌套括号 `it.each(...)` 及 `resolves.not` 判定；TS 变异改用 `.split("\n")` 防止 `\u2028` 行偏移错位。
+- **报告、CI 与工程化加固（P2-02 ~ P2-04）**：统一 Markdown 内联代码 `_md_code_span` 安全转义；`--diff` 正常跳过的 `conftest.py` 不再计入 `skipped_conftest_files`；`explain --finding` 增加 JSON 结构校验；CI `ruff` 扩展为 `E9,F,B`；`tests/plugin/package.test.mjs` 解耦 `npm_execpath` 与仓库根临时目录；`dsh/index.js` 支持单引号与 YAML 多行 frontmatter。
 
 ## 0.2.1 - 2026-12-20
 

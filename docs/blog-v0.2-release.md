@@ -22,7 +22,7 @@
 3. **双语言覆盖与增量审查存在盲区**：`conftest.py` 不审、继承字段不合并、TS 类方法与 `beforeEach` 漏检、`--diff` 只改源码契约时反而把测试侧漂移吞掉；
 4. **变异执行器在真实仓库不够皮实**：字母序前 N 抽样偏差、超时无上限、基线失败丢整份报告、混合仓库默认报错、非 UTF-8 编码有损恢复。
 
-`v0.2.0` 与 `v0.2.1` 围绕这四大痛点完成了系统级加固，测试套件从基线 `17` 项扩展至 `48` 项 Python 测试 + `3` 项 Node 插件打包验收测试，并在 Linux / macOS / Windows × Python 3.10 / 3.12 六矩阵 CI 全绿通过。
+`v0.2.0` 与 `v0.2.1` 围绕这四大痛点完成了系统级加固：发版基线时测试套件从 `17` 项扩展至 `48` 项 Python 测试 + `3` 项 Node 插件打包验收测试（后续 `未发布` 分支又持续补充了 AST 精确变异、pytest 导入来源检查与全仓系统审计回归测试），并在 Linux / macOS / Windows × Python 3.10 / 3.12 六矩阵 CI 全绿通过。
 
 ---
 
@@ -201,7 +201,7 @@ flowchart LR
 | 验证项 | v0.1.1 基线 (`a45ccf9`) | v0.2.1 当前状态 |
 |---|---|---|
 | 字节码与语法警告检查 (`-W error::SyntaxWarning -m compileall`) | exit `0` | exit `0` |
-| Python 单元与端到端测试 (`python -m pytest -v`) | `17 passed` | **`48 passed, 0 failed, 0 skipped`**（47 个测试函数，含 1 项双编码参数化） |
+| Python 单元与端到端测试 (`python -m pytest -v`) | `17 passed` | **`48 passed, 0 failed, 0 skipped`**（`v0.2.1` 发版基线数据；后续持续递增见 `CHANGELOG.md` 未发布节） |
 | Node 插件注册、真实打包搬移与 CLI 验收 (`npm test`) | `3 passed` | **`3 passed, 0 failed`** |
 | 全仓违规措辞扫描（`隔离沙盒 \| Isolated sandbox \| 沙盒微变异`） | 4 处 | **`0` 处** |
 | GitHub Actions 三 OS × Python 3.10/3.12 矩阵 | — | 全绿通过 |

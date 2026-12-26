@@ -13,21 +13,41 @@ const SKILL_DIR = join(PLUGIN_DIR, 'skills', 'mock-reality-check')
 const SKILL_DIR_TOKEN = "'${CLAUDE_SKILL_DIR}'"
 const FRONTMATTER = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?/u
 
-function parseFrontmatter(block) {
+export function parseFrontmatter(block) {
   const meta = {}
-  for (const line of block.split(/\r?\n/u)) {
+  const lines = block.split(/\r?\n/u)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
     const match = /^([A-Za-z][\w-]*):\s*(.*)$/u.exec(line)
     if (!match) continue
+    const key = match[1]
     const raw = match[2].trim()
-    if (raw.startsWith('"')) {
+    if (raw === '>' || raw === '>-' || raw === '|' || raw === '|-') {
+      const folded = raw.startsWith('>')
+      const parts = []
+      while (i + 1 < lines.length && (/^\s+\S/u.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
+        i++
+        const trimmed = lines[i].trim()
+        if (trimmed === '' && parts.length === 0) continue
+        parts.push(trimmed)
+      }
+      while (parts.length > 0 && parts[parts.length - 1] === '') parts.pop()
+      meta[key] = folded ? parts.join(' ').replace(/\s+/gu, ' ').trim() : parts.join('\n')
+      continue
+    }
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
       try {
-        meta[match[1]] = JSON.parse(raw)
+        meta[key] = JSON.parse(raw)
         continue
       } catch {
         // fall through to plain value
       }
     }
-    meta[match[1]] = raw
+    if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+      meta[key] = raw.slice(1, -1).replaceAll("''", "'")
+      continue
+    }
+    meta[key] = raw
   }
   return meta
 }

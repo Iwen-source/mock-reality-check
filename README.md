@@ -100,6 +100,7 @@ flowchart TD
 | [cli.py](skills/mock-reality-check/scripts/mrc/cli.py) | 命令编排、结果汇总与退出码 |
 | [discover.py](skills/mock-reality-check/scripts/mrc/discover.py) | 发现源码和测试文件、读取 Git 改动行 |
 | [py_indexer.py](skills/mock-reality-check/scripts/mrc/py_indexer.py) / [py_auditor.py](skills/mock-reality-check/scripts/mrc/py_auditor.py) | Python 契约提取、Mock 绑定及断言审计 |
+| [ts_lexer.py](skills/mock-reality-check/scripts/mrc/ts_lexer.py) | TS / JS 注释、字符串、模板 `${...}`、正则字面量与平衡括号共享词法工具 |
 | [ts_indexer.py](skills/mock-reality-check/scripts/mrc/ts_indexer.py) / [ts_auditor.py](skills/mock-reality-check/scripts/mrc/ts_auditor.py) | TS / JS 可识别写法的索引与检查 |
 | [models.py](skills/mock-reality-check/scripts/mrc/models.py) / [contract.py](skills/mock-reality-check/scripts/mrc/contract.py) | 共享数据结构、返回载荷与调用签名核对 |
 | [mutator.py](skills/mock-reality-check/scripts/mrc/mutator.py) | 变异候选、工作副本、测试执行和清理 |
@@ -190,13 +191,13 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 
 | 规则 | Python | TS / JS | 检查方向与主要限制 |
 | --- | --- | --- | --- |
-| MRC001 | 支持（含 `conftest.py` 与类内 fixture、别名 `patch`、拼错顶层包名 `POSSIBLE`、`create=True` 降级 `POSSIBLE`） | 支持（`vi.mock`、`spyOn` 含 `Class.prototype` 幽灵方法；未声明 `@/` 计入盲区） | 不存在或未导出的 Mock / Spy 目标；动态导入、动态属性与 `conftest` 模块级 `.start()` 计入盲区 |
-| MRC002 | 支持（`@dataclass`/`BaseModel`/`TypedDict`/`NamedTuple`、继承合并、排除 `ClassVar`） | 支持（`interface` 含 `extends` 且防同名串话、类方法、单参箭头[无返回注解时仅做参数数量与存在性索引]、`beforeEach`、`mockImplementation`；`mockRejectedValue` 单独计数） | 返回字段、必填项、类型及访问方式漂移；未知/嵌套未知载荷、CommonJS (`module.exports`/`exports.*`)、重导出 `export {...} from` 与同名 Schema 冲突计入盲区 |
-| MRC003 | 支持（`assert_called*_with`、`assert_any_call`） | 支持（`toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith`） | 调用断言与真实签名冲突；需成功关联真实函数和参数 |
-| MRC004 | 支持 | 不适用（Python only） | Python 内部 Mock 缺少 `autospec`/`spec_set` 约束 |
-| MRC005 | 支持 | 不适用（Python only） | 用 Mock 替换被测函数自身 |
-| MRC006 | 支持 | 支持（剥离注释与字符串字面量） | 恒真、空壳或仅检查存在性的弱断言 |
-| MRC007 | 支持（AST 节点定位 + `compile()` 预检，6 类算子；pytest 导入来源检查） | 支持（注释/字符串/泛型/CRLF 防护，无编译器预检，4 类带空格二元算子） | 变异后测试返回 0 且可用的导入检查无错误；按文件轮询抽样，`TIMEOUT`/`ERROR` 不计入击杀，全 `ERROR`/`TIMEOUT`/`SKIPPED` 返回退出码 1 |
+| MRC001 | 支持（含 `conftest.py` 与类内 fixture、别名 `patch`、类级 `@patch`、关键字 `patch(target=...)`、`mocker.spy`、拼错顶层包名 `POSSIBLE`、`create=True` 降级 `POSSIBLE`） | 支持（`vi.mock`、`spyOn` 含 `Class.prototype` 幽灵方法、`tsconfig` `extends` 与精确别名；未声明 `@/` 计入盲区） | 不存在或未导出的 Mock / Spy 目标；动态导入、动态属性、`patch.dict` 与 `conftest` 模块级 `.start()` 计入盲区 |
+| MRC002 | 支持（`@dataclass`/`BaseModel`/`TypedDict`/`NamedTuple`、MRO 继承合并、`dataclass.field()`、排除 `ClassVar`/`InitVar`、模块限定返回注解与嵌套 Schema 校验） | 支持（`interface` 含 `extends` 且防同名串话、`export { a as b }`、混合导入、类方法、单参箭头、`let spy` + `beforeEach`、链式 `.mock*Once`、`mockImplementation`；`mockRejectedValue` 单独计数） | 返回字段、必填项、非空 `None`、类型/字面量严格比对及访问方式漂移；双端均统计未知与嵌套未知载荷，CommonJS、跨文件 `export {...} from` 与同名 Schema 冲突计入盲区 |
+| MRC003 | 支持（`assert_called*_with`、`assert_any_call`、`AsyncMock` `assert_awaited*_with`/`assert_any_await`、位置+关键字重复绑定） | 支持（`toHaveBeenCalledWith` / `OnceWith` / `LastCalledWith` / `NthCalledWith`） | 调用断言与真实签名冲突；需成功关联真实函数和参数 |
+| MRC004 | 支持（`patch` / `mocker.patch`；`monkeypatch.setattr` 与 `mocker.spy` 不适用且不误报） | 不适用（Python only） | Python 内部 Mock 缺少 `autospec`/`spec_set` 约束 |
+| MRC005 | 支持（含别名 `patch`） | 不适用（Python only） | 用 Mock 替换被测函数自身 |
+| MRC006 | 支持（含无 `as m` 的 `patch`、`unittest` `assertTrue`/`assertIsNotNone`、`AsyncMock` `assert_awaited*`） | 支持（剥离注释、字符串、模板 `${...}` 与正则字面量；识别 `resolves.not` 与嵌套 `it.each`） | 恒真、空壳或仅检查存在性的弱断言 |
+| MRC007 | 支持（AST 节点定位 + 算子优先级 + 多行 `if` `GUARD_NEGATE` + `compile()` 预检，6 类算子含 `in`/`/`/`//`/`%`；pytest 导入来源检查） | 支持（注释/正则/字符串/泛型/CRLF/`\u2028` 防护，无编译器预检，4 类带空格二元算子） | 变异后测试返回 0 且可用的导入检查无错误；按文件轮询抽样，`TIMEOUT`/`ERROR` 不计入击杀，全 `ERROR`/`TIMEOUT`/`SKIPPED` 返回退出码 1 |
 
 详细示例见 [规则手册](skills/mock-reality-check/references/rules.md)。静态扫描对同一输入具有确定性；变异层受运行环境与超时影响，不承诺跨机逐字一致。发现层读取目标仓库 `pytest.ini` 时仅解析 `norecursedirs`（不解析 `testpaths` / `pythonpath`），支持 `src/` 布局探测与 `.mjs`/`.cjs`。
 
@@ -206,7 +207,7 @@ python skills/mock-reality-check/scripts/mrc.py explain /path/to/repo --finding 
 - 环境变量默认按跨平台必需白名单透传，凭据类变量默认剔除（可用 `--env NAME` 显式放行，报告仅列变量名不列值；注意白名单包含 `HOME`/`USERPROFILE`/`PYTHONPATH`/`NODE_OPTIONS` 以保证运行时正常，故用户主目录配置仍可读）。`.env` / `.env.*` 默认不复制（可用 `--copy-dotenv` 显式启用）。
 - Python 测试优先导入工作副本的源码（仓库根目录、`src/`、`lib/` 及发现的 `packages/*/src` 等目录），并将 `PYTHONPATH` 中指向原仓库的路径改写到副本，适用于常见的 editable install 布局。
 - pytest 在会话结束时检查主测试进程仍加载模块的 `__file__`。选中目标必须对应副本文件；若仍加载原仓库中已发现的项目 Python 文件，也会拒绝该结果，允许复用仓库内虚拟环境的依赖。基线检查失败时返回退出码 3，并在 `mutation_meta.import_path_errors` 保留原因；变异期间检查失败或缺失结果时记为 `ERROR`。未加载的目标仍可生成存活变异结论。非 pytest 的自定义 `--cmd` 仅应用路径改写，不执行该来源检查（`mutation_meta.python_import_check = "unsupported_runner"`）；独立子进程及已从模块表卸载的模块不在该检查覆盖范围内。
-- **默认全复制模式（不共享目录）**：工具自身不再通过硬链接或目录链接共享任何原仓库目录（单文件 >50MB、嵌套 `node_modules` 与源码内 `.sandbox` 会跳过并在报告清单中明示）；大仓库全复制会增加磁盘与复制耗时，如需提速可显式传入 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。注意：测试代码若主动读写绝对路径或 `$HOME` 下文件，仍可能触及副本外文件。
+- **默认全复制模式（不共享目录）**：工具自身不再通过硬链接或目录链接共享任何原仓库目录（单文件 >50MB、嵌套 `node_modules`、源码内 `.sandbox` 以及指向仓库外或悬空/循环的符号链接均会跳过并在报告清单中明示）；大仓库全复制会增加磁盘与复制耗时，如需提速可显式传入 `--share-deps` 链接根级 `node_modules`/`.cache`/`.turbo`（此时测试写入会落回原仓库）。注意：测试代码若主动读写绝对路径或 `$HOME` 下文件，仍可能触及副本外文件。
 - 目标测试仍继承当前用户权限和网络访问能力，可能访问外部服务；重定向临时目录不能保证第三方测试的所有写入都在该目录。
 
 请仅对可信项目、可丢弃副本和合适虚拟环境运行；需要隔离不可信代码时由操作系统、容器或虚拟机提供边界。不要把生产凭据或真实业务数据交给不可信测试。
