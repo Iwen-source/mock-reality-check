@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -90,7 +90,8 @@ function runNpmPack(packArgs, cwd) {
 test('完整插件包搬到中文空格目录后，真实扫描、变异与 UTF8 输出可用', async () => {
   const tempRoot = resolve(process.env.MRC_TEST_TMPDIR || tmpdir())
   mkdirSync(tempRoot, { recursive: true })
-  const scratch = mkdtempSync(join(tempRoot, 'mrc-plugin-pack-'))
+  // macOS tmpdir 经符号链接（/var→/private/var），import 解析真实路径，断言须用规范化路径
+  const scratch = mkdtempSync(join(realpathSync(tempRoot), 'mrc-plugin-pack-'))
   const npmCache = process.env.MRC_NPM_CACHE || join(scratch, 'npm-cache')
   try {
     const packed = JSON.parse(
@@ -153,7 +154,7 @@ test('完整插件包搬到中文空格目录后，真实扫描、变异与 UTF8
     assert.equal(report.metrics.total_mutants, 2)
     assert.ok(readFileSync(join(out, 'report.md'), 'utf8').includes('MRC002'))
   } finally {
-    const within = relative(tempRoot, scratch)
+    const within = relative(realpathSync(tempRoot), scratch)
     assert.ok(within && !within.startsWith('..') && !isAbsolute(within))
     rmSync(scratch, { recursive: true, force: true })
   }
