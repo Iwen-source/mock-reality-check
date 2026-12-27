@@ -1125,7 +1125,7 @@ def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
         ("ARITH_OP_FLIP", " - ", " + "),
         ("ARITH_OP_FLIP", " * ", " / "),
     ]
-    for idx, (orig, clean_ln) in enumerate(zip(orig_lines, clean_lines), start=1):
+    for idx, (orig, clean_ln) in enumerate(zip(orig_lines, clean_lines, strict=True), start=1):
         if line_filter is not None and idx not in line_filter:
             continue
         s = clean_ln.strip()

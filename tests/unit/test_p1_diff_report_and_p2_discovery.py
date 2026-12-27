@@ -91,7 +91,7 @@ def test_p2_01_mjs_cjs_discovery_ref_guard_and_out_of_repo_target(tmp_path: Path
     # Option-injection ref starting with `-` must be rejected
     try:
         git_changed_lines(repo, "--output=/tmp/pwn")
-        assert False, "Expected ValueError/RuntimeError for ref starting with '-'"
+        raise AssertionError("Expected ValueError/RuntimeError for ref starting with '-'")
     except RuntimeError as exc:
         assert "非法" in str(exc) or "-" in str(exc)
 

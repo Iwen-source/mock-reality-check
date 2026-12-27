@@ -233,16 +233,20 @@ def audit_ts_tests(
         sym_map: dict[str, tuple[str, str]] = {}
         ns_map: dict[str, str] = {}
 
-        def _register_named_specs(spec_str: str, mkey: str) -> None:
+        def _register_named_specs(
+            spec_str: str,
+            mkey: str,
+            target_map: dict[str, tuple[str, str]],
+        ) -> None:
             for item in spec_str.split(","):
                 tok = item.replace("type ", "").strip()
                 if not tok:
                     continue
                 if " as " in tok:
                     orig, alias = [x.strip() for x in tok.split(" as ", 1)]
-                    sym_map[alias] = (mkey, orig)
+                    target_map[alias] = (mkey, orig)
                 else:
-                    sym_map[tok] = (mkey, tok)
+                    target_map[tok] = (mkey, tok)
 
         for m in IMPORT_MIXED_NAMED_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):
@@ -252,7 +256,7 @@ def audit_ts_tests(
             if not mkey:
                 continue
             sym_map[def_alias] = (mkey, "default")
-            _register_named_specs(spec_str, mkey)
+            _register_named_specs(spec_str, mkey, sym_map)
 
         for m in IMPORT_MIXED_NS_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):
@@ -270,7 +274,7 @@ def audit_ts_tests(
             mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
             if not mkey:
                 continue
-            _register_named_specs(spec_str, mkey)
+            _register_named_specs(spec_str, mkey, sym_map)
 
         for m in IMPORT_NS_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):

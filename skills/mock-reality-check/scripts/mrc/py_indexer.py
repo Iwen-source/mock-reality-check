@@ -475,7 +475,7 @@ def _extract_func_spec(
     if args.vararg:
         params.append(ParamSpec(name=args.vararg.arg, kind="vararg", has_default=True))
 
-    for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults):
+    for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults, strict=True):
         ptag, _, _, _ = _parse_type_annotation(kw_arg.annotation) if kw_arg.annotation else ("any", False, (), None)
         params.append(ParamSpec(name=kw_arg.arg, kind="kwonly", has_default=kw_def is not None, type_tag=ptag))
 

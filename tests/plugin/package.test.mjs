@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -67,8 +67,9 @@ function runNpmPack(packArgs, cwd) {
 }
 
 test('完整插件包搬到中文空格目录后，真实扫描、变异与 UTF8 输出可用', async () => {
-  const tempRoot = resolve(process.env.MRC_TEST_TMPDIR || tmpdir())
-  mkdirSync(tempRoot, { recursive: true })
+  const rawTempRoot = resolve(process.env.MRC_TEST_TMPDIR || tmpdir())
+  mkdirSync(rawTempRoot, { recursive: true })
+  const tempRoot = realpathSync(rawTempRoot)
   const scratch = mkdtempSync(join(tempRoot, 'mrc-plugin-pack-'))
   const npmCache = process.env.MRC_NPM_CACHE || join(scratch, 'npm-cache')
   try {

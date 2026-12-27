@@ -1211,7 +1211,7 @@ def _ast_to_payload(expr: ast.expr) -> PayloadValue:
         if any(k is None for k in expr.keys):
             return PayloadValue(kind="unknown", type_tag="any", line=expr.lineno)
         entries: dict[str, PayloadValue] = {}
-        for k, v in zip(expr.keys, expr.values):
+        for k, v in zip(expr.keys, expr.values, strict=True):
             if isinstance(k, ast.Constant) and isinstance(k.value, str):
                 entries[k.value] = _ast_to_payload(v)
         return PayloadValue(kind="dict", type_tag="dict", dict_entries=entries, line=expr.lineno)
