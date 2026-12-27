@@ -6,6 +6,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from mrc.cli import main
 from mrc.discover import discover_repo, git_changed_lines
 
@@ -89,11 +91,8 @@ def test_p2_01_mjs_cjs_discovery_ref_guard_and_out_of_repo_target(tmp_path: Path
     assert any(p.name == "util.test.mjs" for p in layout.ts_tests)
 
     # Option-injection ref starting with `-` must be rejected
-    try:
+    with pytest.raises(RuntimeError, match="非法|-"):
         git_changed_lines(repo, "--output=/tmp/pwn")
-        assert False, "Expected ValueError/RuntimeError for ref starting with '-'"
-    except RuntimeError as exc:
-        assert "非法" in str(exc) or "-" in str(exc)
 
     # Out-of-repo --target must fail early with exit 3
     outside = tmp_path / "outside.py"

@@ -55,6 +55,7 @@ class TsRepoIndex:
     has_default_export: set[str] = field(default_factory=set)
     ambiguous_schemas: list[str] = field(default_factory=list)
     unsupported_constructs: dict[str, int] = field(default_factory=dict)
+    parse_failed_files: list[str] = field(default_factory=list)
 
 
 def ts_module_key(root: Path, path: Path) -> str:
@@ -79,7 +80,11 @@ def index_ts_sources(root: Path, ts_files: list[Path]) -> TsRepoIndex:
         idx.known_modules.add(mkey)
         idx.module_exports.setdefault(mkey, set())
 
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            idx.parse_failed_files.append(rel_file)
+            continue
         clean = strip_ts_comments(raw)
         str_spans = compute_ts_string_spans(clean)
 

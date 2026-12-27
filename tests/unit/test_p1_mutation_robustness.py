@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import sysconfig
 import venv
 from pathlib import Path
 
@@ -227,6 +228,10 @@ def editable_python(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(sys, "executable", str(python))
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.setenv("PYTHONDONTWRITEBYTECODE", "1")
+    # 外层解释器若在 venv 中（pytest 只装在外层 venv），system_site_packages 看不到它；
+    # 以 .pth 注入外层 site-packages，使嵌套 venv 能 import pytest（CI 系统解释器下为重复路径，无害）。
+    outer_purelib = sysconfig.get_paths()["purelib"]
+    (site_packages / "outer_site_packages.pth").write_text(outer_purelib + "\n", encoding="utf-8")
     (site_packages / "editable_dependency.py").write_text("VALUE = 5\n", encoding="utf-8")
     return site_packages
 

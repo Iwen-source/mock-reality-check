@@ -169,8 +169,11 @@ def _check_item_against_schema(
     all_schemas: dict[str, SchemaSpec],
     prefix: str = "",
     allows_none: bool = False,
+    _depth: int = 0,
 ) -> list[tuple[str, str]]:
     issues: list[tuple[str, str]] = []
+    if _depth > 100:
+        return issues
     if item.kind == "unknown":
         return issues
     if item.type_tag == "none":
@@ -207,7 +210,7 @@ def _check_item_against_schema(
             )
         )
     check_missing = item.kind != "partial_mock_bag"
-    issues.extend(_diff_dict_against_schema(item, schema, all_schemas, prefix, check_missing=check_missing))
+    issues.extend(_diff_dict_against_schema(item, schema, all_schemas, prefix, check_missing=check_missing, _depth=_depth))
     return issues
 
 
@@ -217,6 +220,7 @@ def _diff_dict_against_schema(
     all_schemas: dict[str, SchemaSpec],
     prefix: str = "",
     check_missing: bool = True,
+    _depth: int = 0,
 ) -> list[tuple[str, str]]:
     issues: list[tuple[str, str]] = []
     certainty = "DEFINITE" if schema.strict_keys else "POSSIBLE"
@@ -256,6 +260,7 @@ def _diff_dict_against_schema(
                     all_schemas,
                     prefix=f"{prefix}字段 `{key}` -> ",
                     allows_none=_allows_none_tag(fspec.type_tag),
+                    _depth=_depth + 1,
                 )
             )
             continue
@@ -307,7 +312,8 @@ def check_call_against_signature(func: FuncSpec, call: CallAssertion, bound_meth
                 f"仅接受 `{sorted(kw_allowed)}`"
             )
 
-    pos_names = {p.name for p in pos_params[: call.pos_count]}
+    # 仅 pos_or_kw 参数会与同名关键字重复绑定；posonly 同名关键字进入 **kwargs，合法
+    pos_names = {p.name for p in pos_params[: call.pos_count] if p.kind == "pos_or_kw"}
     dup_args = sorted(pos_names & call.kw_names)
     if dup_args:
         return (

@@ -53,7 +53,7 @@ def index_python_sources(root: Path, py_files: list[Path]) -> PyRepoIndex:
         try:
             src = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(path))
-        except SyntaxError:
+        except (SyntaxError, ValueError, RecursionError, OSError):
             rel_err = safe_rel_posix(root, path)
             idx.parse_failed_files.append(rel_err)
             continue

@@ -22,8 +22,10 @@ export function parseFrontmatter(block) {
     if (!match) continue
     const key = match[1]
     const raw = match[2].trim()
-    if (raw === '>' || raw === '>-' || raw === '|' || raw === '|-') {
-      const folded = raw.startsWith('>')
+    // YAML 块标量头：>| 后可跟 chomping (+/-) 与缩进指示符 (1-9)，顺序可互换，如 >2、>-2、|2-
+    const blockHead = /^([>|])(?:[+-]?[1-9]?|[1-9][+-]?)(?:\s+#.*)?$/u.exec(raw)
+    if (blockHead) {
+      const folded = blockHead[1] === '>'
       const parts = []
       while (i + 1 < lines.length && (/^\s+\S/u.test(lines[i + 1]) || lines[i + 1].trim() === '')) {
         i++
@@ -35,19 +37,27 @@ export function parseFrontmatter(block) {
       meta[key] = folded ? parts.join(' ').replace(/\s+/gu, ' ').trim() : parts.join('\n')
       continue
     }
-    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
-      try {
-        meta[key] = JSON.parse(raw)
-        continue
-      } catch {
-        // fall through to plain value
+    if (raw.startsWith('"')) {
+      // 双引号标量后可跟行尾注释：description: "a: b" # comment
+      const quoted = /^("(?:[^"\\]|\\.)*")\s*(?:#.*)?$/u.exec(raw)
+      if (quoted) {
+        try {
+          meta[key] = JSON.parse(quoted[1])
+          continue
+        } catch {
+          // fall through to plain value
+        }
       }
     }
-    if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
-      meta[key] = raw.slice(1, -1).replaceAll("''", "'")
-      continue
+    if (raw.startsWith("'")) {
+      const quoted = /^('(?:[^']|'')*')\s*(?:#.*)?$/u.exec(raw)
+      if (quoted) {
+        meta[key] = quoted[1].slice(1, -1).replaceAll("''", "'")
+        continue
+      }
     }
-    meta[key] = raw
+    // plain 标量：空格 + # 起为行尾注释（值内无空格的 # 保留）
+    meta[key] = raw.replace(/\s+#.*$/u, '').trim()
   }
   return meta
 }
