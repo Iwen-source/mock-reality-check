@@ -6,46 +6,17 @@ import json
 import re
 from pathlib import Path
 
-from .models import AuditSummary, redact_secrets
+from .models import AuditSummary
 
 
 def _md_code_span(text: str, escape_pipe: bool = False) -> str:
     """Wrap text in a Markdown inline code span that safely handles embedded backticks and table pipes."""
-    # 文件名/测试名含换行时折叠，避免破版注入新行结构
-    s = " ".join(text.splitlines())
-    s = s.replace("|", "\\|") if escape_pipe else s
+    s = text.replace("|", "\\|") if escape_pipe else text
     runs = re.findall(r"`+", s)
     fence_len = (max(len(r) for r in runs) + 1) if runs else 1
     fence = "`" * fence_len
     pad = " " if s.startswith("`") or s.endswith("`") else ""
     return f"{fence}{pad}{s}{pad}{fence}"
-
-
-def _md_escape_inline(text: str) -> str:
-    """Escape code-derived text so it cannot inject links/images/HTML/headings into the report.
-
-    Collapses whitespace (no injected headings/lists) and escapes Markdown/HTML
-    metacharacters; the rendered text stays readable as plain prose.
-    """
-    collapsed = " ".join(redact_secrets(text).split())
-    out: list[str] = []
-    for ch in collapsed:
-        if ch in "\\`*_[]<>!#|":
-            out.append("\\" + ch)
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def _redact_value(value: object) -> object:
-    """Recursively redact strings inside mutation_meta/blindspots before persisting."""
-    if isinstance(value, str):
-        return redact_secrets(value)
-    if isinstance(value, list):
-        return [_redact_value(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _redact_value(v) for k, v in value.items()}
-    return value
 
 
 def _md_fenced_block(text: str, lang: str = "text") -> list[str]:
@@ -131,7 +102,7 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
             "unknown_counts_by_level": {
                 "file_level": {
                     k: summary.unknown_counts[k]
-                    for k in ("parse_failed_files", "skipped_conftest_files", "skipped_external_symlinks", "skipped_inrepo_dir_symlinks", "skipped_generic_dir_files", "unclassified_test_dir_files", "oversized_files", "star_import_files", "commonjs_exports_files", "reexport_from_files")
+                    for k in ("parse_failed_files", "skipped_conftest_files", "skipped_external_symlinks", "star_import_files", "commonjs_exports_files", "reexport_from_files")
                     if summary.unknown_counts.get(k, 0) > 0
                 },
                 "mock_level": {
@@ -160,8 +131,8 @@ def write_reports(summary: AuditSummary, out_dir: Path) -> tuple[Path, Path]:
         },
         "findings": [f.to_dict() for f in summary.findings],
         "mutants": [m.to_dict() for m in summary.mutants],
-        "mutation_meta": _redact_value(summary.mutation_meta),
-        "blindspots": _redact_value(summary.blindspots),
+        "mutation_meta": summary.mutation_meta,
+        "blindspots": summary.blindspots,
     }
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     md_path.write_text(render_markdown(summary), encoding="utf-8")
@@ -217,12 +188,12 @@ def render_markdown(summary: AuditSummary) -> str:
         base_tail = summary.mutation_meta.get("baseline_output_tail") or ""
         if base_tail:
             lines.append("")
-            lines.extend(_md_fenced_block(redact_secrets(str(base_tail))))
+            lines.extend(_md_fenced_block(str(base_tail)))
     elif summary.mutation_meta.get("zero_candidates"):
         lines.append("- **警告**：未生成有效变异候选，本报告不构成变异验证。")
     if summary.mutation_meta:
         lines.append("")
-        lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。报告输出尾部按 2KB 截断并尽力脱敏（best-effort，不保证覆盖所有凭据形态，公开分享前请复核）。")
+        lines.append("> **工作副本边界提示**：微变异在工作副本（非安全隔离环境）中运行，继承当前用户权限与网络访问能力，仅对可信项目执行。报告可能包含测试进程的原始输出尾部（已按 2KB 截断）。")
         passed_envs = summary.mutation_meta.get("passed_env_names") or []
         if passed_envs:
             lines.append(f"- 透传环境变量名（仅名称，不含值）：{_md_code_span(', '.join(passed_envs))}")
@@ -235,18 +206,7 @@ def render_markdown(summary: AuditSummary) -> str:
         if dotenv_skipped:
             lines.append(f"- 默认排除的 `.env*` 文件：{_md_code_span(', '.join(dotenv_skipped))}")
         elif summary.mutation_meta.get("copy_dotenv"):
-            lines.append("- 注意：已启用 `--copy-dotenv`，`.env*` 与凭据文件已复制到工作副本中。")
-        credential_skipped = summary.mutation_meta.get("credential_skipped") or []
-        if credential_skipped:
-            lines.append(
-                f"- 默认排除的凭据文件（.npmrc/.pypirc/*.pem/*.key/id_rsa 等，`--copy-dotenv` 可显式包含）："
-                f"{_md_code_span(', '.join(credential_skipped))}"
-            )
-        oversized_targets = summary.mutation_meta.get("oversized_target_files") or []
-        if oversized_targets:
-            lines.append(
-                f"- 超过变异源文件大小上限（5MB）而未生成变异的目标文件：{_md_code_span(', '.join(oversized_targets))}"
-            )
+            lines.append("- 注意：已启用 `--copy-dotenv`，`.env*` 文件已复制到工作副本中。")
         skipped_paths = summary.mutation_meta.get("skipped_paths") or []
         if skipped_paths:
             lines.append(f"- 工作副本中跳过的目录/文件：{_md_code_span(', '.join(skipped_paths))}")
@@ -267,18 +227,18 @@ def render_markdown(summary: AuditSummary) -> str:
         for f in summary.findings:
             cert_tag = "" if f.certainty == "DEFINITE" else " `[可能]`"
             ref_part = f"（真实契约：{_md_code_span(f.target_ref)}）" if f.target_ref else ""
-            lines.append(f"### [{f.finding_id}] [{f.severity}] `{f.rule_id}` {_md_escape_inline(f.title)}{cert_tag}")
+            lines.append(f"### [{f.finding_id}] [{f.severity}] `{f.rule_id}` {f.title}{cert_tag}")
             lines.append(f"- 位置：{_md_code_span(f'{f.file}:{f.line}')}（测试：{_md_code_span(f.test_name)}）{ref_part}")
-            lines.append(f"- 证据：{_md_escape_inline(f.detail)}")
+            lines.append(f"- 证据：{f.detail}")
             if f.fix_hint:
-                lines.append(f"- 修复建议：{_md_escape_inline(f.fix_hint)}")
+                lines.append(f"- 修复建议：{f.fix_hint}")
             lines.append("")
 
     if summary.mutants:
         lines.extend(["## 3. 微变异执行明细", "", "| ID | 算子 | 位置 | 状态 | 退出码 | 原始代码 | 变异后代码 | 耗时 |", "|---|---|---|---|---|---|---|---|"])
         for m in summary.mutants:
-            orig_c = _md_code_span(redact_secrets(m.original_line), escape_pipe=True)
-            mut_c = _md_code_span(redact_secrets(m.mutated_line), escape_pipe=True)
+            orig_c = _md_code_span(m.original_line, escape_pipe=True)
+            mut_c = _md_code_span(m.mutated_line, escape_pipe=True)
             loc_c = _md_code_span(f"{m.file}:{m.line}", escape_pipe=True)
             ec_str = str(m.exit_code) if m.exit_code is not None else "-"
             lines.append(f"| `{m.mutant_id}` | `{m.operator}` | {loc_c} | **{m.status}** | `{ec_str}` | {orig_c} | {mut_c} | {m.duration_ms}ms |")
@@ -287,10 +247,10 @@ def render_markdown(summary: AuditSummary) -> str:
         if detail_mutants:
             lines.extend(["### 异常/存活变异体输出尾部", ""])
             for m in detail_mutants:
-                note_part = f"（{_md_escape_inline(m.classification_note)}）" if m.classification_note else ""
+                note_part = f"（{m.classification_note}）" if m.classification_note else ""
                 lines.append(f"#### `{m.mutant_id}` [{m.status}] {_md_code_span(f'{m.file}:{m.line}')}{note_part}")
                 if m.output_tail:
-                    lines.extend(_md_fenced_block(redact_secrets(m.output_tail)))
+                    lines.extend(_md_fenced_block(m.output_tail))
                 lines.append("")
 
     if summary.blindspots or summary.total_unknowns > 0:
@@ -300,10 +260,6 @@ def render_markdown(summary: AuditSummary) -> str:
                 "parse_failed_files": "[文件级] 语法错误跳过的文件数",
                 "skipped_conftest_files": "[文件级] 跳过未审的 conftest.py 文件数",
                 "skipped_external_symlinks": "[文件级] 跳过的仓库外或悬空符号链接数",
-                "skipped_inrepo_dir_symlinks": "[文件级] 未进入的仓内目录符号链接数",
-                "skipped_generic_dir_files": "[文件级] 通用目录名（build/dist/env/coverage/.tmp）跳过的源码/测试文件数",
-                "unclassified_test_dir_files": "[文件级] 测试目录下未分类（非测试命名且无测试定义）文件数",
-                "oversized_files": "[文件级] 超过扫描大小上限（2MB）跳过的文件数",
                 "star_import_files": "[文件级] 含 `from ... import *` 的源文件数",
                 "commonjs_exports_files": "[文件级] 使用 CommonJS (`module.exports`/`exports.*`) 未索引的文件数",
                 "reexport_from_files": "[文件级] 使用 `export { ... } from` 重导出未链接函数体的文件数",
@@ -321,7 +277,7 @@ def render_markdown(summary: AuditSummary) -> str:
                 if val > 0:
                     lines.append(f"- {label}：`{val}`")
         for b in summary.blindspots:
-            lines.append(f"- {redact_secrets(b)}")
+            lines.append(f"- {b}")
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"

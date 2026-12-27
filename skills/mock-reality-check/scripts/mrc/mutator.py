@@ -12,14 +12,13 @@ import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .discover import IGNORE_DIRS, MAX_SCAN_FILE_BYTES, RepoLayout, safe_rel_posix
-from .models import Finding, MutantOutcome, redact_secrets
+from .discover import IGNORE_DIRS, RepoLayout, safe_rel_posix
+from .models import Finding, MutantOutcome
 from .ts_lexer import compute_ts_string_spans, in_ts_spans, strip_ts_comments
 
 # Cross-platform minimal environment variable allowlist (matched case-insensitively).
@@ -43,12 +42,7 @@ DEFAULT_ENV_ALLOWLIST: frozenset[str] = frozenset({
 })
 
 MAX_SINGLE_COPY_BYTES = 50 * 1024 * 1024  # 50 MB per-file copy cap
-MAX_TOTAL_COPY_BYTES = 1024 * 1024 * 1024  # 1 GiB total working-copy budget; excess files skipped & listed
 MAX_OUTPUT_TAIL_CHARS = 2048
-# 子进程输出有界捕获：每流保留头+尾各 64K 字符供分类，报告只留末 2KB 脱敏尾部。
-MAX_CAPTURE_HEAD_CHARS = 64 * 1024
-MAX_CAPTURE_TAIL_CHARS = 64 * 1024
-MAX_MUTANT_SOURCE_BYTES = 5 * 1024 * 1024  # 变异生成整读源文件上限（显式 --target 亦然）
 DEFAULT_MAX_MUTANT_TIMEOUT = 120.0
 SHARED_CACHE_DIRS: tuple[str, ...] = ("node_modules", ".cache", ".turbo")
 
@@ -100,9 +94,22 @@ _ASSERTION_FAIL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SECRET_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\b(sk-[A-Za-z0-9]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16})\b"), "[REDACTED]"),
+    (
+        re.compile(r"((?:api[_-]?key|secret|token|password|passwd|auth)\s*[=:]\s*['\"]?)([^\s'\",;]{6,})", re.IGNORECASE),
+        r"\1[REDACTED]",
+    ),
+)
+
+
 def _sanitize_output_tail(text: str) -> str:
-    """Best-effort redaction before persisting test output into reports (see models.redact_secrets)."""
-    return redact_secrets(text)
+    """Redact common credential/token patterns before persisting test output into reports."""
+    cleaned = text
+    for pat, repl in _SECRET_REDACT_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    return cleaned
 
 
 def _tail_output(stdout: str, stderr: str, limit: int = MAX_OUTPUT_TAIL_CHARS) -> str:
@@ -204,52 +211,21 @@ class BaselineFailureError(RuntimeError):
         self.meta = meta or {}
 
 
-class _BoundedCapture:
-    """Retain only head+tail of a stream so a chatty test cannot OOM the auditor.
-
-    Classification (M-1) needs both ends: assertion/infra signatures may sit at
-    the very start while the runner summary sits at the end.
-    """
-
-    def __init__(self) -> None:
-        self._head: list[bytes] = []
-        self._head_len = 0
-        self._tail = b""
-        self.total = 0
-
-    def feed(self, chunk: bytes) -> None:
-        self.total += len(chunk)
-        if self._head_len < MAX_CAPTURE_HEAD_CHARS:
-            take = chunk[: MAX_CAPTURE_HEAD_CHARS - self._head_len]
-            self._head.append(take)
-            self._head_len += len(take)
-            chunk = chunk[len(take) :]
-        if chunk:
-            self._tail = (self._tail + chunk)[-MAX_CAPTURE_TAIL_CHARS:]
-
-    def text(self) -> str:
-        head = b"".join(self._head)
-        kept = len(head) + len(self._tail)
-        if self.total <= kept:
-            raw = head + self._tail
-        else:
-            marker = f"\n...[output truncated: {self.total - kept} bytes omitted]...\n".encode()
-            raw = head + marker + self._tail
-        return raw.decode("utf-8", errors="replace")
-
-
 def _run_with_group_timeout(
     cmd: list[str],
     cwd: Path,
     env: dict[str, str],
     timeout: float,
 ) -> tuple[int, str, str]:
-    """Run subprocess in its own process group, bounded output capture, kill group/tree on timeout."""
+    """Run subprocess in its own process group and kill the entire group/tree on timeout."""
     popen_kwargs: dict[str, Any] = {
         "cwd": str(cwd),
         "env": env,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -257,26 +233,9 @@ def _run_with_group_timeout(
         popen_kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **popen_kwargs)
-    captures = {"stdout": _BoundedCapture(), "stderr": _BoundedCapture()}
-
-    def _pump(stream: Any, capture: _BoundedCapture) -> None:
-        try:
-            while True:
-                chunk = stream.read1(65536)
-                if not chunk:
-                    break
-                capture.feed(chunk)
-        except (OSError, ValueError):
-            pass
-
-    threads = [
-        threading.Thread(target=_pump, args=(proc.stdout, captures["stdout"]), daemon=True),
-        threading.Thread(target=_pump, args=(proc.stderr, captures["stderr"]), daemon=True),
-    ]
-    for t in threads:
-        t.start()
     try:
-        proc.wait(timeout=timeout)
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
     except subprocess.TimeoutExpired as exc:
         if os.name == "nt":
             subprocess.run(
@@ -296,20 +255,12 @@ def _run_with_group_timeout(
                 except OSError:
                     pass
         try:
-            proc.wait(timeout=5)
+            out_after, err_after = proc.communicate(timeout=5)
         except Exception:
-            pass
-        for t in threads:
-            t.join(timeout=2)
-        raise subprocess.TimeoutExpired(
-            cmd=cmd,
-            timeout=timeout,
-            output=captures["stdout"].text(),
-            stderr=captures["stderr"].text(),
-        ) from exc
-    for t in threads:
-        t.join(timeout=5)
-    return proc.returncode, captures["stdout"].text(), captures["stderr"].text()
+            out_after, err_after = "", ""
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or out_after or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or err_after or "")
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout, output=out_s, stderr=err_s) from exc
 
 
 def _select_round_robin(per_file_cands: list[list[CandidateMutant]], max_mutants: int) -> list[CandidateMutant]:
@@ -387,15 +338,8 @@ def run_micro_mutations(
     sorted_sources = sorted(sources, key=lambda p: safe_rel_posix(root, p))
     per_file_cands: list[list[CandidateMutant]] = []
     total_candidates = 0
-    oversized_targets: list[str] = []
     for src_path in sorted_sources:
         rel = safe_rel_posix(root, src_path)
-        try:
-            if src_path.stat().st_size > MAX_MUTANT_SOURCE_BYTES:
-                oversized_targets.append(rel)
-                continue
-        except OSError:
-            continue
         line_filter = changed_lines.get(rel) if changed_lines is not None else None
         file_cands: list[CandidateMutant] = []
         if src_path.suffix == ".py":
@@ -418,8 +362,6 @@ def run_micro_mutations(
         "skipped_paths": [],
         "dotenv_skipped": [],
         "skipped_other_lang_sources": skipped_other_lang,
-        "oversized_target_files": oversized_targets,
-        "credential_skipped": [],
         "sampling_strategy": "deterministic_round_robin_by_file",
         "total_candidates": total_candidates,
         "selected_mutants": len(candidates),
@@ -531,30 +473,9 @@ def run_micro_mutations(
                 continue
 
             sfile = sandbox_work / cand.rel_file
-            try:
-                orig_bytes = sfile.read_bytes()
-            except OSError:
-                orig_bytes = b""
+            orig_bytes = sfile.read_bytes()
             orig_text, orig_enc = _decode_source_bytes(orig_bytes)
             lines = orig_text.splitlines(keepends=True)
-            if not orig_bytes or cand.line > len(lines):
-                # 目标在副本中缺失（复制预算跳过/基线测试删除或改短）：记 ERROR，不崩溃丢报告
-                outcomes.append(
-                    MutantOutcome(
-                        mutant_id=mid,
-                        operator=cand.operator,
-                        file=cand.rel_file,
-                        line=cand.line,
-                        original_line=cand.original_line.strip(),
-                        mutated_line=cand.mutated_line.strip(),
-                        status="ERROR",
-                        duration_ms=0,
-                        exit_code=None,
-                        output_tail="",
-                        classification_note="target file missing or truncated in working copy; mutant not executed",
-                    )
-                )
-                continue
             line_ending = "\r\n" if lines[cand.line - 1].endswith("\r\n") else ("\n" if lines[cand.line - 1].endswith("\n") else "")
             lines[cand.line - 1] = cand.mutated_line + line_ending
             if sfile.exists():
@@ -581,8 +502,7 @@ def run_micro_mutations(
                 if mrc == 0:
                     status = "SURVIVED"
                 else:
-                    # 分类看有界捕获的头+尾全文，2KB 尾部仅用于报告留存（长输出不误分类）
-                    status, classification_note = _classify_mutant_failure(mrc, f"{mout}\n{merr}", cmd)
+                    status, classification_note = _classify_mutant_failure(mrc, output_tail, cmd)
                 if import_check:
                     check = _read_import_check(import_check)
                     if check["errors"]:
@@ -596,10 +516,7 @@ def run_micro_mutations(
                 output_tail = _tail_output(out_s, err_s)
                 classification_note = f"timed out after {eff_timeout:.1f}s (not counted as KILLED)"
             finally:
-                # Byte-exact restore so non-UTF-8 files are never corrupted.
-                # 若测试把目标换成了符号链接，先摘链再写，避免还原写穿到链接目标。
-                if sfile.is_symlink():
-                    sfile.unlink()
+                # Byte-exact restore so non-UTF-8 files are never corrupted
                 sfile.write_bytes(orig_bytes)
                 _purge_pyc_for(sfile)
 
@@ -679,21 +596,6 @@ def _is_dotenv_file(name: str) -> bool:
     return name == ".env" or name.startswith(".env.")
 
 
-_CREDENTIAL_FILE_NAMES = frozenset({
-    ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".dockercfg",
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
-})
-_CREDENTIAL_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
-
-
-def _is_credential_file(name: str, rel: str) -> bool:
-    """Credential-bearing files excluded from the working copy by default (same opt-in as .env*)."""
-    lowered = name.lower()
-    if lowered in _CREDENTIAL_FILE_NAMES or lowered.endswith(_CREDENTIAL_SUFFIXES):
-        return True
-    return rel.replace("\\", "/") == ".docker/config.json"
-
-
 def _copy_repo_to_sandbox(
     src_root: Path,
     dst_root: Path,
@@ -707,9 +609,6 @@ def _copy_repo_to_sandbox(
     shared_dirs: list[str] = []
     skipped_paths: list[str] = []
     dotenv_skipped: list[str] = []
-    credential_skipped: list[str] = []
-    copied_bytes = 0
-    budget_exceeded_files = 0
 
     def _logical_rel(p: Path) -> str:
         try:
@@ -722,20 +621,13 @@ def _copy_repo_to_sandbox(
 
     def _copy_function(src: str, dst: str) -> None:
         # Never hardlink files: always copy so in-place writes in tests cannot mutate original repo.
-        nonlocal copied_bytes, budget_exceeded_files
         try:
-            size = os.path.getsize(src)
+            if os.path.getsize(src) > MAX_SINGLE_COPY_BYTES:
+                rel = _logical_rel(Path(src))
+                skipped_paths.append(f"{rel} (>50MB)")
+                return
         except OSError:
-            size = 0
-        if size > MAX_SINGLE_COPY_BYTES:
-            skipped_paths.append(f"{_logical_rel(Path(src))} (>50MB)")
-            return
-        if copied_bytes + size > MAX_TOTAL_COPY_BYTES:
-            budget_exceeded_files += 1
-            if budget_exceeded_files <= 10:
-                skipped_paths.append(f"{_logical_rel(Path(src))} (copy budget exceeded)")
-            return
-        copied_bytes += size
+            pass
         shutil.copy2(src, dst)
 
     def _ignore(cur_dir: str, names: list[str]) -> set[str]:
@@ -766,13 +658,6 @@ def _copy_repo_to_sandbox(
                     skipped_paths.append(f"{rel} (cyclic symlink skipped)")
                     ignored.add(n)
                     continue
-                if not copy_dotenv and (
-                    _is_dotenv_file(target_res.name)
-                    or _is_credential_file(target_res.name, target_res.name)
-                ):
-                    credential_skipped.append(rel)
-                    ignored.add(n)
-                    continue
             if n == ".sandbox":
                 try:
                     target_p = entry.resolve()
@@ -797,30 +682,21 @@ def _copy_repo_to_sandbox(
                     skipped_paths.append(f"{rel} (nested node_modules skipped)")
                 ignored.add(n)
                 continue
-            if not copy_dotenv and _is_dotenv_file(n):
-                # 文件与同名目录都排除（.env 目录整棵不复制）
+            if not copy_dotenv and _is_dotenv_file(n) and entry.is_file():
                 dotenv_skipped.append(rel)
-                ignored.add(n)
-                continue
-            if not copy_dotenv and _is_credential_file(n, rel):
-                credential_skipped.append(rel)
                 ignored.add(n)
                 continue
             if not no_share and cur_resolved == src_resolved and n in SHARED_CACHE_DIRS:
                 ignored.add(n)
         return ignored
 
-    # symlinks=False：仓内链接一律解引用复制内容。保留绝对链接会让副本写入
-    # 穿透回原仓库（H-2）；仓外/悬空/循环链接已在 _ignore 中跳过。
     shutil.copytree(
         src_root,
         dst_root,
-        symlinks=False,
+        symlinks=(os.name != "nt"),
         ignore=_ignore,
         copy_function=_copy_function,
     )
-    if budget_exceeded_files > 10:
-        skipped_paths.append(f"... and {budget_exceeded_files - 10} more files (copy budget exceeded)")
 
     if not no_share:
         for link_dir_name in SHARED_CACHE_DIRS:
@@ -841,9 +717,6 @@ def _copy_repo_to_sandbox(
         "shared_dirs": sorted(shared_dirs),
         "skipped_paths": sorted(skipped_paths),
         "dotenv_skipped": sorted(dotenv_skipped),
-        "credential_skipped": sorted(credential_skipped),
-        "copy_total_bytes": copied_bytes,
-        "copy_budget_bytes": MAX_TOTAL_COPY_BYTES,
     }
     return junctions, copy_meta
 
@@ -855,11 +728,8 @@ def _build_sandbox_env(
     allow_upper = set(DEFAULT_ENV_ALLOWLIST)
     for name in extra_env_names or []:
         cleaned = name.strip()
-        # 非法名（如 FOO=bar、含空格）必须报错，不能静默忽略导致变量未透传还以为已放行。
-        # 允许括号以兼容 Windows 的 PROGRAMFILES(X86) 类名称。
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_()]*", cleaned):
-            raise ValueError(f"非法的环境变量名：{name!r}（--env 只接受变量名，如 --env MY_TOKEN）")
-        allow_upper.add(cleaned.upper())
+        if cleaned:
+            allow_upper.add(cleaned.upper())
 
     env: dict[str, str] = {}
     for k, v in os.environ.items():
@@ -953,8 +823,6 @@ def _detect_js_runner(root: Path) -> str | None:
     if not pkg_json.is_file():
         return None
     try:
-        if pkg_json.stat().st_size > MAX_SCAN_FILE_BYTES:
-            return None
         data = json.loads(pkg_json.read_text(encoding="utf-8", errors="replace"))
     except Exception:
         return None
@@ -986,26 +854,12 @@ def _resolve_test_command(
     rel_tests = [safe_rel_posix(layout.root, p) for p in test_files] if test_files else []
     ts_exts = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
 
-    # Detect mixed-language explicit targets/tests without --cmd, with an accurate message (L-3)
-    def _langs(files: list[Path] | None) -> set[str]:
-        langs: set[str] = set()
-        for p in files or []:
-            if p.suffix == ".py":
-                langs.add("Python")
-            elif p.suffix in ts_exts:
-                langs.add("TS/JS")
-        return langs
-
-    target_langs, test_langs = _langs(target_files), _langs(test_files)
-    if len(target_langs) > 1:
+    # Detect mixed-language explicit targets/tests without --cmd
+    explicit_files = (test_files or []) + (target_files or [])
+    has_explicit_ts = any(p.suffix in ts_exts for p in explicit_files)
+    has_explicit_py = any(p.suffix == ".py" for p in explicit_files)
+    if target_files and has_explicit_ts and has_explicit_py:
         raise RuntimeError("混合语言 --target（同时含 Python 与 TS/JS）无法自动探测单一测试命令，请拆分执行或通过 --cmd 指定。")
-    if len(test_langs) > 1:
-        raise RuntimeError("混合语言 --tests（同时含 Python 与 TS/JS）无法自动探测单一测试命令，请拆分执行或通过 --cmd 指定。")
-    if target_langs and test_langs and target_langs != test_langs:
-        raise RuntimeError(
-            f"--target（{'/'.join(sorted(target_langs))}）与 --tests（{'/'.join(sorted(test_langs))}）"
-            "语言不一致，无法自动探测单一测试命令，请对齐语言或通过 --cmd 指定。"
-        )
 
     prefer_ts = False
     if test_files and all(p.suffix in ts_exts for p in test_files):
@@ -1085,10 +939,10 @@ def _should_mutate_binop(node: ast.BinOp) -> bool:
 
 
 def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
+    raw, _ = _decode_source_bytes(src_path.read_bytes())
     try:
-        raw, _ = _decode_source_bytes(src_path.read_bytes())
         tree = ast.parse(raw, filename=str(src_path))
-    except (SyntaxError, ValueError, RecursionError, OSError):
+    except SyntaxError:
         return []
 
     lines = raw.splitlines()
@@ -1151,7 +1005,7 @@ def _generate_py_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
             trial_lines[lineno - 1] = mut_line
             try:
                 compile("\n".join(trial_lines), rel_file, "exec")
-            except (SyntaxError, ValueError, RecursionError):
+            except SyntaxError:
                 continue
             seen.add((lineno, mut_line))
             mutants.append(
@@ -1238,10 +1092,7 @@ def _apply_py_node_mutation(line: str, node: ast.AST, op: str) -> str | None:
 
 
 def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | None) -> list[CandidateMutant]:
-    try:
-        raw, _ = _decode_source_bytes(src_path.read_bytes())
-    except OSError:
-        return []
+    raw, _ = _decode_source_bytes(src_path.read_bytes())
     raw_lf = raw.replace("\r\n", "\n").replace("\r", "\n")
     clean = strip_ts_comments(raw_lf)
     str_spans = compute_ts_string_spans(clean)
@@ -1294,16 +1145,6 @@ def _generate_ts_mutants(src_path: Path, rel_file: str, line_filter: set[int] | 
                 # Guard against TS generics `<T>` or arrow `=>`
                 if old in (" < ", " > "):
                     if "=>" in clean_ln or re.search(r"[A-Za-z_$][\w$]*\s*<[^>]+>", clean_ln):
-                        search_pos = pos + len(old)
-                        continue
-                # `return trueish` / `xreturn true` 不是布尔字面量，须词边界（M-8）
-                if op == "BOOL_CONST_FLIP":
-                    before = clean_ln[pos - 1] if pos > 0 else ""
-                    after_idx = pos + len(old)
-                    after = clean_ln[after_idx] if after_idx < len(clean_ln) else ""
-                    if (before and (before.isalnum() or before in "_$")) or (
-                        after and (after.isalnum() or after in "_$")
-                    ):
                         search_pos = pos + len(old)
                         continue
                 found_pos = pos

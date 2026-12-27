@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .contract import check_call_against_signature, check_payload_against_func
-from .discover import MAX_SCAN_FILE_BYTES, safe_rel_posix
+from .discover import safe_rel_posix
 from .models import CallAssertion, Finding, FuncSpec, PayloadValue, count_nested_unknowns
 from .ts_indexer import TsRepoIndex
 from .ts_lexer import (
@@ -59,7 +59,6 @@ class TsAuditResult:
     ts_unresolved_mocks: int = 0
     undeclared_alias_mocks: int = 0
     rejected_value_mocks: int = 0
-    parse_failed_files: list[str] = field(default_factory=list)
     findings: list[Finding] = field(default_factory=list)
 
 
@@ -75,8 +74,6 @@ def _read_tsconfig_chain(cfg_path: Path, visited: set[Path], depth: int = 0) -> 
         return None, {}, cfg_path.parent
     visited.add(resolved)
     try:
-        if resolved.stat().st_size > MAX_SCAN_FILE_BYTES:
-            return None, {}, cfg_path.parent
         clean_json = strip_ts_comments(resolved.read_text(encoding="utf-8", errors="replace"))
         clean_json = re.sub(r",\s*([}\]])", r"\1", clean_json)
         data = json.loads(clean_json)
@@ -158,19 +155,6 @@ def load_tsconfig_path_aliases(root: Path) -> list[tuple[str, list[str]]]:
     return aliases
 
 
-def _register_named_specs(sym_map: dict[str, tuple[str, str]], spec_str: str, mkey: str) -> None:
-    """Register `import { a, b as c }` named specs into sym_map (explicit binding, no loop closure)."""
-    for item in spec_str.split(","):
-        tok = item.replace("type ", "").strip()
-        if not tok:
-            continue
-        if " as " in tok:
-            orig, alias = [x.strip() for x in tok.split(" as ", 1)]
-            sym_map[alias] = (mkey, orig)
-        else:
-            sym_map[tok] = (mkey, tok)
-
-
 def audit_ts_tests(
     root: Path,
     test_files: list[Path],
@@ -242,16 +226,23 @@ def audit_ts_tests(
         rel = safe_rel_posix(root, path)
         if changed_lines is not None and rel not in changed_lines and not changed_source_files:
             continue
-        try:
-            raw = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            result.parse_failed_files.append(rel)
-            continue
+        raw = path.read_text(encoding="utf-8", errors="replace")
         clean = strip_ts_comments(raw)
         str_spans = compute_ts_string_spans(clean)
 
         sym_map: dict[str, tuple[str, str]] = {}
         ns_map: dict[str, str] = {}
+
+        def _register_named_specs(spec_str: str, mkey: str) -> None:
+            for item in spec_str.split(","):
+                tok = item.replace("type ", "").strip()
+                if not tok:
+                    continue
+                if " as " in tok:
+                    orig, alias = [x.strip() for x in tok.split(" as ", 1)]
+                    sym_map[alias] = (mkey, orig)
+                else:
+                    sym_map[tok] = (mkey, tok)
 
         for m in IMPORT_MIXED_NAMED_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):
@@ -261,7 +252,7 @@ def audit_ts_tests(
             if not mkey:
                 continue
             sym_map[def_alias] = (mkey, "default")
-            _register_named_specs(sym_map, spec_str, mkey)
+            _register_named_specs(spec_str, mkey)
 
         for m in IMPORT_MIXED_NS_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):
@@ -279,7 +270,7 @@ def audit_ts_tests(
             mkey = _resolve_ts_import(root, path, imp_path, index, ts_aliases)
             if not mkey:
                 continue
-            _register_named_specs(sym_map, spec_str, mkey)
+            _register_named_specs(spec_str, mkey)
 
         for m in IMPORT_NS_RE.finditer(clean):
             if in_ts_spans(m.start(), str_spans):
@@ -978,11 +969,7 @@ def _resolve_ts_mock_func(
     return None
 
 
-def parse_js_literal(
-    raw: str, line: int = 0, obj_factories: dict[str, str] | None = None, _depth: int = 0
-) -> PayloadValue:
-    if _depth > 100:
-        return PayloadValue(kind="unknown", type_tag="any", line=line)
+def parse_js_literal(raw: str, line: int = 0, obj_factories: dict[str, str] | None = None) -> PayloadValue:
     """Parse a JS/TS object, array, primitive literal, or local factory call into PayloadValue."""
     s = raw.strip()
     s = re.sub(r"\s+as\s+[A-Za-z_$][\w$<>|\[\]\s.]*$", "", s).strip()
@@ -1011,7 +998,7 @@ def parse_js_literal(
         inner = s[1:-1].strip()
         if not inner:
             return PayloadValue(kind="list", type_tag="list", list_items=[], line=line)
-        items = [parse_js_literal(chunk, line, obj_factories, _depth + 1) for chunk in _split_top_level(inner, seps={","}) if chunk.strip()]
+        items = [parse_js_literal(chunk, line, obj_factories) for chunk in _split_top_level(inner, seps={","}) if chunk.strip()]
         return PayloadValue(kind="list", type_tag="list", list_items=items, line=line)
 
     if s.startswith("{") and s.endswith("}"):
@@ -1037,7 +1024,7 @@ def parse_js_literal(
                 continue
             key = colon_parts[0].strip().strip("'\"")
             v_part = ":".join(colon_parts[1:]).strip()
-            entries[key] = parse_js_literal(v_part, line, obj_factories, _depth + 1)
+            entries[key] = parse_js_literal(v_part, line, obj_factories)
         return PayloadValue(kind="dict", type_tag="dict", dict_entries=entries, line=line)
 
     return PayloadValue(kind="unknown", type_tag="any", line=line)

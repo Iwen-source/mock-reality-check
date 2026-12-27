@@ -2,68 +2,8 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
-
-# 尽力脱敏（best-effort）：覆盖主流凭据形态，但不可能完备；
-# 报告仍不应直接贴到公开渠道而不复核。顺序敏感：先整块/整串形态，再键值形态。
-_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # PEM 私钥块（含未闭合到文本末尾的截断块）
-    (
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
-            re.DOTALL,
-        ),
-        "[REDACTED PRIVATE KEY]",
-    ),
-    # URL 内嵌凭据 scheme://user:pass@host（scheme 限长+起点锚定防回溯）
-    (
-        re.compile(r"((?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]{0,31}://)[^\s/@:]{1,256}:[^\s/@]{1,256}@"),
-        r"\1[REDACTED]@",
-    ),
-    # Authorization: Bearer/Basic/Token <value>（Basic 须带 Authorization 前缀，避免误伤英文 prose）
-    (
-        re.compile(
-            r"((?:Authorization\s*:\s*(?:Bearer|Basic|Token)|Bearer)\s+)[A-Za-z0-9._\-+/=]{8,}",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]",
-    ),
-    # JWT
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b"), "[REDACTED]"),
-    # 主流 token 前缀
-    (
-        re.compile(
-            r"\b(?:sk-[A-Za-z0-9_\-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
-            r"xox[baprs]-[A-Za-z0-9\-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[A-Za-z0-9_\-]{20,}|"
-            r"glpat-[A-Za-z0-9_\-]{12,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_\-]{16,}|hf_[A-Za-z0-9]{20,})\b"
-        ),
-        "[REDACTED]",
-    ),
-    # 键值形态：键名任一分段含敏感词（含 AWS_SECRET_ACCESS_KEY 这类复合名），
-    # 值可为带引号多词串、JSON 风格 "key": "value"，或裸 token。
-    (
-        # (?<![...]) 锚定键名起点 + 键长上限，避免长字母串上的灾难性回溯
-        re.compile(
-            r"((?<![A-Za-z0-9_.\-])[\"']?[A-Za-z0-9_.\-]{0,64}?(?:api[_-]?key|secret|token|password|passwd|credential|"
-            r"private[_-]?key|access[_-]?key|auth)[A-Za-z0-9_.\-]{0,64}[\"']?\s*(?:==|[:=])\s*)"
-            r"(?!(?:Basic|Bearer|Token)\s+\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^\s'\",;\[\]]{4,})",
-            re.IGNORECASE,
-        ),
-        r"\1[REDACTED]",
-    ),
-)
-
-
-def redact_secrets(text: str) -> str:
-    """Best-effort redaction of common credential shapes before text is persisted in reports."""
-    if not text:
-        return text
-    cleaned = text
-    for pat, repl in _REDACT_PATTERNS:
-        cleaned = pat.sub(repl, cleaned)
-    return cleaned
 
 
 @dataclass(frozen=True)
@@ -121,14 +61,16 @@ class PayloadValue:
 def count_nested_unknowns(payload: PayloadValue) -> int:
     """Count unknown nested values inside dict/attr_bag/list payloads (excluding root itself)."""
     cnt = 0
-    stack: list[PayloadValue] = [*payload.dict_entries.values(), *payload.list_items]
-    while stack:
-        val = stack.pop()
+    for val in payload.dict_entries.values():
         if val.kind == "unknown":
             cnt += 1
         else:
-            stack.extend(val.dict_entries.values())
-            stack.extend(val.list_items)
+            cnt += count_nested_unknowns(val)
+    for item in payload.list_items:
+        if item.kind == "unknown":
+            cnt += 1
+        else:
+            cnt += count_nested_unknowns(item)
     return cnt
 
 
@@ -156,12 +98,7 @@ class Finding:
     fix_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        # title/detail 等可能内嵌被审代码片段，落盘前尽力脱敏
-        for key in ("title", "detail", "fix_hint", "test_name", "target_ref"):
-            if isinstance(data.get(key), str):
-                data[key] = redact_secrets(data[key])
-        return data
+        return asdict(self)
 
 
 @dataclass
@@ -179,12 +116,7 @@ class MutantOutcome:
     classification_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        # original_line/mutated_line 是被审源码原行，可能含硬编码凭据
-        for key in ("original_line", "mutated_line", "output_tail", "classification_note"):
-            if isinstance(data.get(key), str):
-                data[key] = redact_secrets(data[key])
-        return data
+        return asdict(self)
 
 
 @dataclass

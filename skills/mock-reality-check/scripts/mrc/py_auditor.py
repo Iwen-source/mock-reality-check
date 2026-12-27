@@ -177,7 +177,7 @@ def audit_python_tests(
         try:
             src = cf_path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(cf_path))
-        except (SyntaxError, ValueError, RecursionError, OSError):
+        except SyntaxError:
             parsed_conftests.append((cf_path, rel, None))
             continue
         conftest_fixtures.update(_collect_fixture_names(tree))
@@ -190,7 +190,7 @@ def audit_python_tests(
         try:
             src = path.read_text(encoding="utf-8", errors="replace")
             tree = ast.parse(src, filename=str(path))
-        except (SyntaxError, ValueError, RecursionError, OSError):
+        except SyntaxError:
             result.parse_failed_files.append(rel)
             continue
 
@@ -1186,9 +1186,7 @@ def _looks_like_exception(expr: ast.expr) -> bool:
     return bool(name) and (name.endswith("Error") or name.endswith("Exception") or name in ("Exception", "BaseException"))
 
 
-def _ast_to_payload(expr: ast.expr, _depth: int = 0) -> PayloadValue:
-    if _depth > 100:
-        return PayloadValue(kind="unknown", type_tag="any", line=getattr(expr, "lineno", 0))
+def _ast_to_payload(expr: ast.expr) -> PayloadValue:
     if isinstance(expr, ast.Constant):
         v = expr.value
         if v is None:
@@ -1215,7 +1213,7 @@ def _ast_to_payload(expr: ast.expr, _depth: int = 0) -> PayloadValue:
         entries: dict[str, PayloadValue] = {}
         for k, v in zip(expr.keys, expr.values):
             if isinstance(k, ast.Constant) and isinstance(k.value, str):
-                entries[k.value] = _ast_to_payload(v, _depth + 1)
+                entries[k.value] = _ast_to_payload(v)
         return PayloadValue(kind="dict", type_tag="dict", dict_entries=entries, line=expr.lineno)
 
     if isinstance(expr, ast.Call):
@@ -1223,22 +1221,22 @@ def _ast_to_payload(expr: ast.expr, _depth: int = 0) -> PayloadValue:
         if short_fn == "dict" and not expr.args:
             if any(kw.arg is None for kw in expr.keywords):
                 return PayloadValue(kind="unknown", type_tag="any", line=expr.lineno)
-            entries = {kw.arg: _ast_to_payload(kw.value, _depth + 1) for kw in expr.keywords if kw.arg}
+            entries = {kw.arg: _ast_to_payload(kw.value) for kw in expr.keywords if kw.arg}
             return PayloadValue(kind="dict", type_tag="dict", dict_entries=entries, line=expr.lineno)
         if short_fn == "SimpleNamespace":
             if any(kw.arg is None for kw in expr.keywords):
                 return PayloadValue(kind="unknown", type_tag="any", line=expr.lineno)
-            entries = {kw.arg: _ast_to_payload(kw.value, _depth + 1) for kw in expr.keywords if kw.arg}
+            entries = {kw.arg: _ast_to_payload(kw.value) for kw in expr.keywords if kw.arg}
             return PayloadValue(kind="attr_bag", type_tag="SimpleNamespace", dict_entries=entries, line=expr.lineno)
         if short_fn in ("MagicMock", "Mock", "AsyncMock"):
             mock_meta_kwargs = {"spec", "spec_set", "autospec", "wraps", "name", "side_effect", "return_value", "unsafe"}
             data_kws = [kw for kw in expr.keywords if kw.arg and kw.arg not in mock_meta_kwargs]
             if data_kws:
-                entries = {kw.arg: _ast_to_payload(kw.value, _depth + 1) for kw in data_kws if kw.arg}
+                entries = {kw.arg: _ast_to_payload(kw.value) for kw in data_kws if kw.arg}
                 return PayloadValue(kind="partial_mock_bag", type_tag=short_fn, dict_entries=entries, line=expr.lineno)
 
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        items = [_ast_to_payload(e, _depth + 1) for e in expr.elts]
+        items = [_ast_to_payload(e) for e in expr.elts]
         return PayloadValue(kind="list", type_tag="list", list_items=items, line=expr.lineno)
 
     return PayloadValue(kind="unknown", type_tag="any", line=getattr(expr, "lineno", 0))
